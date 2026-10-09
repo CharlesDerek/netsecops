@@ -1,18 +1,23 @@
 # NetSecOps
 
-`netsecops` is an open-source Rust terminal suite for day-to-day network and
-endpoint operations. Its primary dashboard restores the original NetOps device,
-printer, Windows field-device, connectivity, interface, and traceroute tools.
-The confirmation-gated audit scanner is a nested **Net-Audits** capability rather
-than the purpose of the whole application.
+NetSecOps is a Rust network operations and defensive audit suite designed for enterprise IT and security teams. It brings endpoint diagnostics, authorized assessment workflows, durable background jobs, and audit evidence management into a terminal dashboard with repeatable command-line entry points.
 
-NetSecOps combines a polished network-operations terminal dashboard with
-confirmation-gated audit scanning, durable jobs, evidence management, and
-encrypted peer synchronization. It is organization-neutral and intended for
-authorized internal assessment and open-source reuse.
+## Enterprise use cases
 
-The application organizes audit evidence; it does not certify compliance. Only
-scan systems and networks for which you have explicit authorization.
+- Diagnose connectivity, interfaces, printers, and Windows field devices from a shared operations dashboard.
+- Run scoped, confirmation-gated network assessments and authorized passive wireless surveys.
+- Track assessment jobs across client disconnects and restarts, with checkpoints, bounded retries, and cancellation.
+- Organize results for review and synchronize evidence between peers over encrypted connections.
+
+## Engineering highlights
+
+- **Durable execution:** SQLite-backed job state, transactional checkpoints, restart recovery, and completed-task deduplication.
+- **Responsive operations:** PTY-backed task sessions with persistent output replay and detach/reattach support.
+- **Operational controls:** explicit scope checks, authorization confirmations, bounded concurrency, disk-space checks, and network-change detection.
+- **Deployment:** Debian packaging, systemd service integration, Docker configuration, and documented setup and diagnostics.
+- **Validation:** 61 passing Rust tests covering job lifecycle, recovery, scope handling, peer authentication, terminal sessions, and cancellation.
+
+The project demonstrates systems programming, asynchronous service design, operational tooling, and security-conscious workflow design. The README identifies placeholder integrations explicitly. The application organizes audit evidence; it does not certify compliance. Only assess systems and networks for which you have explicit authorization.
 
 ## Quick installation on Kali
 

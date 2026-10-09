@@ -1,0 +1,43 @@
+# Rust build output and release artifacts
+/target/
+/dist/
+*.deb
+*.rpm
+*.msi
+*.exe
+
+# Local application state, audit evidence, and exported reports
+/.netsecops/
+/net-audits/
+/NetSecOps-Audits/
+/reports/
+/exports/
+*.nmap
+*.gnmap
+*.xml
+*.console.log
+
+# Secrets, credentials, certificates, and machine-local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.sqlite
+*.sqlite3
+credentials/
+secrets/
+
+# Editor and OS metadata
+.idea/
+.vscode/
+.DS_Store
+*.swp
+
+# Generated local audit reports and dependency mirrors
+/audit/
+/third_party/
+*.log

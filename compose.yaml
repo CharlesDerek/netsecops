@@ -1,0 +1,15 @@
+services:
+  server:
+    build: .
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./.netsecops:/app/.netsecops
+    restart: unless-stopped
+
+  scanner:
+    profiles: ["scanner"]
+    build:
+      context: .
+      dockerfile: Dockerfile.scanner
+    network_mode: host

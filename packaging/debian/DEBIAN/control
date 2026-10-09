@@ -1,0 +1,10 @@
+Package: netsecops
+Version: 0.6.0
+Section: admin
+Priority: optional
+Architecture: amd64
+Depends: nmap, sudo, systemd
+Maintainer: NETSECOPS Security
+Description: Open-source network operations and defensive audit toolkit
+ Rust TUI with device diagnostics, route tracing, authorized audit workflows,
+ durable scan jobs, evidence inventory, and a loopback review service.

@@ -1,0 +1,40 @@
+[Unit]
+Description=NETSECOPS Security durable background scan daemon
+Documentation=file:/usr/local/share/doc/netsecops/DAEMON.md
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/netsecops daemon run \
+  --socket /run/netsecops/control.sock \
+  --database /var/lib/netsecops/state.sqlite3 \
+  --output-directory /var/lib/netsecops/results \
+  --nmap-executable /usr/bin/nmap
+User=root
+Group=netsecops
+RuntimeDirectory=netsecops
+RuntimeDirectoryMode=0750
+StateDirectory=netsecops
+StateDirectoryMode=0700
+LogsDirectory=netsecops
+LogsDirectoryMode=0700
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45s
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=false
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

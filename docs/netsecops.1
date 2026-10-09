@@ -1,0 +1,218 @@
+.TH NETSECOPS-SECURITY 1 "July 2026" "netsecops" "User Commands"
+.SH NAME
+netsecops \- confirmation-gated network audit readiness scan and evidence orchestrator
+.SH SYNOPSIS
+.B netsecops
+.RI [ OPTIONS ]
+.RI [ COMMAND ]
+.br
+.B netsecops
+.B menu
+.br
+.B netsecops
+.B workflow
+.I SUBCOMMAND
+.br
+.B netsecops
+.B daemon
+.I SUBCOMMAND
+.SH DESCRIPTION
+.B netsecops
+provides interactive and scripted workflows for authorized network audit readiness network
+scanning, durable background scan jobs, three-scan evidence collection, report
+review, and encrypted evidence synchronization.
+.PP
+Running without a command opens the main interactive menu. Menu navigation,
+dry runs, profile management, status, history, and report inspection normally run
+without root privileges. When an actual Nmap profile needs elevated capabilities,
+the application uses its existing privilege checks at that point.
+.PP
+The generated evidence supports readiness review and does not by itself prove audit
+DSS compliance. Only networks explicitly authorized by the operator may be scanned.
+.SH GLOBAL OPTIONS
+.TP
+.BR \-\-retries " " \fIN\fR
+Set retries after the first attempt for reviewed external operations. The default
+is 2, meaning one initial attempt and at most two retries.
+.TP
+.BR \-h ", " \-\-help
+Display command documentation. Place the flag after a command to document that
+command, for example
+.BR "netsecops workflow \-\-help" .
+.TP
+.BR \-V ", " \-\-version
+Display the application version.
+.SH TOP-LEVEL COMMANDS
+.TP
+.B menu
+Open the complete nested interactive menu.
+.TP
+.B field
+Open the guided connect, scan, synchronize, retrieve, and update workflow.
+.TP
+.B doctor
+Inspect application runtime prerequisites.
+.TP
+.B setup
+Inspect and, after confirmation, install or repair Kali runtime dependencies.
+.TP
+.B self-test
+Verify required components without scanning a network.
+.TP
+.B scan
+Run a confirmation-gated one-off Nmap scan. Non-loopback targets require
+.BR \-\-allow\-remote .
+.TP
+.B workflow
+Manage the location-based three-scan evidence workflow.
+.TP
+.B daemon
+Create, inspect, start, pause, resume, cancel, retry, attach to, or export durable
+background scan jobs.
+.TP
+.B server
+Manage the localized loopback review server.
+.TP
+.B mesh
+Pair authorized laptops and synchronize network audit evidence.
+.TP
+.B uninstall
+Remove application packages and services while preserving network audit evidence and user
+configuration.
+.SH LOCATION WORKFLOW
+.TP
+.B workflow start
+Select a location, traffic direction, authorized network, and scan profile.
+Two immediate confirmations are required before the three-scan batch starts.
+.TP
+.B workflow dry-run
+Validate selections and preview the Nmap command and output stem without invoking
+Nmap or marking a scan successful.
+.TP
+.B workflow status
+Display completion state for every configured location and direction.
+.TP
+.B workflow locations
+Edit the persistent location checklist.
+.TP
+.B workflow settings
+Create, select, inspect, or reset structured scan profiles.
+.TP
+.B workflow metrics
+Display successful scan durations and medians.
+.TP
+.B workflow failures
+Display the persistent failure and recovery tree.
+.PP
+Each attempt keeps the existing output stem and may produce
+.IR .xml ,
+.IR .nmap ,
+.IR .gnmap ,
+and
+.IR .console.log
+files. Per-scan
+.I scan-N.json
+state supports restart and recovery.
+.SH BACKGROUND JOBS
+Background commands connect to:
+.PP
+.RS
+.B /run/netsecops/control.sock
+.RE
+.PP
+The socket is owned by
+.BR netsecops.service .
+If a menu reports that the daemon is unavailable, inspect or start it with:
+.PP
+.RS
+.nf
+systemctl status netsecops.service
+sudo systemctl start netsecops.service
+.fi
+.RE
+.PP
+Useful commands include:
+.PP
+.RS
+.nf
+netsecops daemon list
+netsecops daemon diagnostics
+netsecops daemon progress JOB_ID
+netsecops daemon attach JOB_ID
+netsecops daemon export JOB_ID
+.fi
+.RE
+.PP
+Use
+.B netsecops daemon \-\-help
+and help on individual daemon subcommands for their complete arguments.
+.SH EVIDENCE AND CONFIGURATION
+The default per-user network audit evidence root is:
+.PP
+.RS
+.B $HOME/NetSecOps-Audits
+.RE
+.PP
+Set
+.B NETSECOPS_DATA_DIR
+to use the application's configured alternative report root. Build output and
+installers are never stored in the evidence directory.
+.PP
+Durable system-daemon state and results use the configured service paths, normally
+under
+.B /var/lib/netsecops
+when installed from the Kali package.
+.SH EXAMPLES
+.nf
+netsecops menu
+netsecops self-test
+netsecops workflow dry-run
+netsecops workflow status
+netsecops scan 127.0.0.1
+netsecops scan --allow-remote 10.20.30.0/24
+netsecops daemon list
+.fi
+.SH DEVELOPMENT
+From the source repository:
+.PP
+.RS
+.nf
+make help
+make run-menu
+make dev
+make check
+make package-kali
+make artifacts
+.fi
+.RE
+.PP
+Local Cargo output stays under
+.IR target/ .
+Packaged release output stays under
+.IR dist/ .
+Neither cleanup target removes network audit evidence, runtime configuration, or credentials.
+.SH SAFETY
+Never scan a network without authorization. Non-loopback scope requires explicit
+authorization, and three-scan batches require immediate operator confirmation.
+The application does not provide stealth, evasion, credential attacks,
+exploitation, or unbounded network discovery.
+.SH FILES
+.TP
+.B $HOME/NetSecOps-Audits
+Default per-user network audit evidence root.
+.TP
+.B /run/netsecops/control.sock
+Background daemon control socket.
+.TP
+.B /var/lib/netsecops
+Default durable daemon state and output root for packaged service operation.
+.TP
+.B /usr/local/share/man/man1/netsecops.1.gz
+Manual installed by the Kali Debian package.
+.SH SEE ALSO
+.BR cargo (1),
+.BR make (1),
+.BR nmap (1),
+.BR systemctl (1)
+.SH AUTHORS
+NETSECOPS Security

@@ -1,0 +1,1654 @@
+//! Long-lived scan controller daemon.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr},
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{bail, Context, Result};
+use rand::RngCore;
+use tokio::{
+    io::BufReader,
+    net::{UnixListener, UnixStream},
+    sync::{mpsc, watch, Mutex, Semaphore},
+    task::JoinSet,
+};
+
+use crate::{
+    ipc::{
+        read_message, write_message, CreateJob, DaemonCommand, ErrorCode, JobProgress, Request,
+        Response, IPC_PROTOCOL_VERSION,
+    },
+    job::{
+        JobState, RetryRecord, ScanJob, ScanTask, StageCheckpoint, TaskState, STATE_SCHEMA_VERSION,
+    },
+    network::{self, InterfaceSnapshot, NetworkChange},
+    power::{self, InhibitorEvent, SleepInhibitor},
+    retry::{RetryDecision, RetryPolicy},
+    storage::{AuditEvent, StageResult, StateStore, StorageError},
+    terminal::{TerminalConfig, TerminalRegistry},
+    worker::{ScanProfile, ScanTiming, WorkerControl, WorkerSpec},
+};
+
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub socket_path: PathBuf,
+    pub database_path: PathBuf,
+    pub prevent_sleep_during_scan: bool,
+    pub output_directory: PathBuf,
+    pub nmap_executable: PathBuf,
+    pub export_directory: PathBuf,
+}
+
+#[derive(Clone)]
+struct WorkerRuntime {
+    store: Arc<Mutex<StateStore>>,
+    terminals: TerminalRegistry,
+    inhibitor: Arc<Mutex<SleepInhibitor>>,
+    cancellations: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    running: Arc<Mutex<HashSet<String>>>,
+    output_directory: PathBuf,
+    nmap_executable: PathBuf,
+    export_directory: PathBuf,
+    global_workers: Arc<Semaphore>,
+    profile_workers: Arc<HashMap<ScanProfile, Arc<Semaphore>>>,
+}
+
+#[derive(Clone)]
+struct ConnectionContext {
+    socket_owner_uid: u32,
+    socket_group_gid: u32,
+    store: Arc<Mutex<StateStore>>,
+    terminals: TerminalRegistry,
+    inhibitor: Arc<Mutex<SleepInhibitor>>,
+    runtime: WorkerRuntime,
+    shutdown_tx: mpsc::Sender<()>,
+}
+
+pub async fn run(config: DaemonConfig) -> Result<()> {
+    prepare_parent(&config.socket_path)?;
+    prepare_parent(&config.database_path)?;
+    remove_stale_socket(&config.socket_path).await?;
+
+    let store = StateStore::open(&config.database_path)
+        .with_context(|| format!("open state database {}", config.database_path.display()))?;
+    let store = Arc::new(Mutex::new(store));
+    let inhibitor = Arc::new(Mutex::new(SleepInhibitor::new(
+        config.prevent_sleep_during_scan,
+    )));
+    let terminal_root = config
+        .database_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("terminal");
+    let terminals = TerminalRegistry::new(terminal_root, TerminalConfig::default());
+    let runtime = WorkerRuntime {
+        store: Arc::clone(&store),
+        terminals: terminals.clone(),
+        inhibitor: Arc::clone(&inhibitor),
+        cancellations: Arc::new(Mutex::new(HashMap::new())),
+        running: Arc::new(Mutex::new(HashSet::new())),
+        output_directory: config.output_directory.clone(),
+        nmap_executable: config.nmap_executable.clone(),
+        export_directory: config.export_directory.clone(),
+        global_workers: Arc::new(Semaphore::new(4)),
+        profile_workers: Arc::new(
+            [
+                ScanProfile::Discovery,
+                ScanProfile::Standard,
+                ScanProfile::DeepTcp,
+                ScanProfile::CiscoManagement,
+            ]
+            .into_iter()
+            .map(|profile| {
+                (
+                    profile,
+                    Arc::new(Semaphore::new(profile.maximum_concurrency())),
+                )
+            })
+            .collect(),
+        ),
+    };
+    recover_incomplete_jobs(&runtime).await?;
+    let listener = UnixListener::bind(&config.socket_path)
+        .with_context(|| format!("bind control socket {}", config.socket_path.display()))?;
+    std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o660))?;
+    let socket_metadata = std::fs::metadata(&config.socket_path)?;
+    let socket_owner_uid = socket_metadata.uid();
+    let socket_group_gid = socket_metadata.gid();
+    log_daemon("info", "daemon_started", None, None);
+    let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+    let (monitor_stop_tx, monitor_stop_rx) = watch::channel(false);
+    let mut connections = JoinSet::new();
+    connections.spawn(environment_monitor(
+        Arc::clone(&store),
+        Arc::clone(&inhibitor),
+        monitor_stop_rx,
+    ));
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted.context("accept daemon control connection")?;
+                let store = Arc::clone(&store);
+                let terminals = terminals.clone();
+                let inhibitor = Arc::clone(&inhibitor);
+                let runtime = runtime.clone();
+                let shutdown_tx = shutdown_tx.clone();
+                let context = ConnectionContext {
+                        socket_owner_uid,
+                        socket_group_gid,
+                        store,
+                        terminals,
+                        inhibitor,
+                        runtime,
+                        shutdown_tx,
+                };
+                connections.spawn(async move { handle_connection(stream, context).await });
+            }
+            _ = shutdown_rx.recv() => break,
+            signal = tokio::signal::ctrl_c() => {
+                signal.context("install daemon Ctrl-C handler")?;
+                break;
+            }
+        }
+    }
+
+    drop(listener);
+    let _ = monitor_stop_tx.send(true);
+    while let Some(result) = connections.join_next().await {
+        result.context("daemon connection task panicked")??;
+    }
+    if config.socket_path.exists() {
+        std::fs::remove_file(&config.socket_path)
+            .with_context(|| format!("remove control socket {}", config.socket_path.display()))?;
+    }
+    log_daemon("info", "daemon_stopped", None, None);
+    Ok(())
+}
+
+async fn recover_incomplete_jobs(runtime: &WorkerRuntime) -> Result<()> {
+    let jobs = runtime.store.lock().await.list_nonterminal_jobs()?;
+    for mut job in jobs {
+        if !matches!(
+            job.state,
+            JobState::ScanningPorts
+                | JobState::DetectingServices
+                | JobState::RunningApprovedChecks
+                | JobState::ProcessingResults
+                | JobState::Interrupted
+                | JobState::Recovering
+                | JobState::RetryScheduled
+        ) {
+            continue;
+        }
+        for task in job.tasks.values_mut() {
+            if task.state == TaskState::Completed && task.checkpoint.is_complete() {
+                continue;
+            }
+            if let Some(process) = &task.nmap {
+                let _ = crate::worker::terminate_verified_process_group(process);
+            }
+            task.state = TaskState::Interrupted;
+            task.error_category = Some(crate::job::FailureCategory::DaemonRestarted);
+            task.last_error = Some("daemon restarted; incomplete task will be retried".into());
+        }
+        let previous = job.state;
+        if job.state != JobState::Interrupted {
+            job.transition(JobState::Interrupted, now_unix_ms())?;
+        }
+        {
+            let mut store = runtime.store.lock().await;
+            store.record_transition(&job, previous, None, Some("daemon startup recovery"))?;
+            for task in job.tasks.values() {
+                store.save_task(&job.id, task)?;
+            }
+        }
+        if runtime.running.lock().await.insert(job.id.clone()) {
+            let runtime = runtime.clone();
+            let job_id = job.id.clone();
+            tokio::spawn(async move {
+                if let Err(error) = run_job(runtime.clone(), job_id.clone()).await {
+                    log_daemon(
+                        "error",
+                        "recovered_job_failed",
+                        Some(&job_id),
+                        Some(&format!("{error:#}")),
+                    );
+                }
+                runtime.running.lock().await.remove(&job_id);
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn environment_monitor(
+    store: Arc<Mutex<StateStore>>,
+    inhibitor: Arc<Mutex<SleepInhibitor>>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut detector = power::SuspendDetector::new(std::time::Duration::from_secs(2));
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                if let Some(duration) = detector.sample() {
+                    let now = now_unix_ms();
+                    store.lock().await.record_audit_event(&AuditEvent {
+                        id: format!("suspend-{now}"),
+                        job_id: None,
+                        actor_uid: None,
+                        action: "system_suspend_resume".into(),
+                        recorded_at_unix_ms: now,
+                        detail: serde_json::json!({"estimated_duration_ms": duration.as_millis()}),
+                    })?;
+                }
+                reconcile_job_networks(&store, &inhibitor).await?;
+            }
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn reconcile_job_networks(
+    store: &Arc<Mutex<StateStore>>,
+    inhibitor: &Arc<Mutex<SleepInhibitor>>,
+) -> Result<()> {
+    let jobs = store.lock().await.list_nonterminal_jobs()?;
+    let routes = network::read_ipv4_routes("/proc/net/route").unwrap_or_default();
+    for mut job in jobs {
+        if matches!(job.state, JobState::Paused | JobState::WaitingForNetwork) {
+            continue;
+        }
+        let Some(recorded) = &job.network else {
+            continue;
+        };
+        let Ok(source_ip) = recorded.source_ip.parse::<IpAddr>() else {
+            continue;
+        };
+        let gateway = recorded
+            .gateway
+            .as_deref()
+            .and_then(|gateway| gateway.parse::<Ipv4Addr>().ok());
+        let expected = InterfaceSnapshot {
+            name: recorded.interface.clone(),
+            up: true,
+            addresses: vec![source_ip],
+            gateway,
+        };
+        let current = network::snapshot(&recorded.interface)?;
+        let target = job
+            .work_units
+            .first()
+            .and_then(|scope| crate::scope::normalize_scope(scope).ok())
+            .map(|scope| scope.network());
+        let Some(target) = target else { continue };
+        let change = network::detect_change(&expected, current.as_ref(), target, &routes);
+        if change == NetworkChange::Unchanged {
+            continue;
+        }
+        let previous = job.state;
+        let next = match change {
+            NetworkChange::InterfaceUnavailable
+            | NetworkChange::InterfaceDown
+            | NetworkChange::RouteUnavailable { .. } => JobState::WaitingForNetwork,
+            _ => JobState::Paused,
+        };
+        job.transition(next, now_unix_ms())
+            .map_err(|error| anyhow::anyhow!(error))?;
+        job.last_error = Some(format!("network safety pause: {change:?}"));
+        job.sleep_inhibitor_active = false;
+        inhibitor.lock().await.release_for_job(&job.id).await;
+        store.lock().await.record_transition(
+            &job,
+            previous,
+            None,
+            Some("automatic network safety pause"),
+        )?;
+    }
+    Ok(())
+}
+
+async fn handle_connection(stream: UnixStream, context: ConnectionContext) -> Result<()> {
+    let credential = stream.peer_cred().context("read Unix peer credentials")?;
+    let peer_uid = credential.uid();
+    let authorized = peer_is_authorized(
+        peer_uid,
+        credential.gid(),
+        credential.pid(),
+        context.socket_owner_uid,
+        context.socket_group_gid,
+    );
+    let mut reader = BufReader::new(stream);
+    if !authorized {
+        write_message(
+            reader.get_mut(),
+            &Response::Error {
+                code: ErrorCode::Unauthorized,
+                message: "peer UID is not authorized for this daemon".into(),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let request = match read_message::<Request>(&mut reader).await {
+        Ok(request) => request,
+        Err(error) => {
+            write_message(
+                reader.get_mut(),
+                &Response::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: error.to_string(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    if request.protocol_version != IPC_PROTOCOL_VERSION {
+        write_message(
+            reader.get_mut(),
+            &Response::Error {
+                code: ErrorCode::IncompatibleProtocol,
+                message: format!(
+                    "client protocol {} is incompatible with daemon protocol {}",
+                    request.protocol_version, IPC_PROTOCOL_VERSION
+                ),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+    let command = match request.command {
+        DaemonCommand::AttachTerminal {
+            job_id,
+            session_id,
+            replay_lines,
+            interactive,
+        } => {
+            return stream_terminal(
+                reader,
+                &context.store,
+                &context.terminals,
+                job_id,
+                session_id,
+                replay_lines,
+                interactive,
+            )
+            .await;
+        }
+        command => command,
+    };
+
+    let wants_shutdown = matches!(command, DaemonCommand::Shutdown { .. });
+    let response = dispatch(
+        command,
+        peer_uid,
+        &context.store,
+        &context.inhibitor,
+        &context.runtime,
+    )
+    .await;
+    write_message(reader.get_mut(), &response).await?;
+    if wants_shutdown && matches!(response, Response::Ok) {
+        let _ = context.shutdown_tx.send(()).await;
+    }
+    Ok(())
+}
+
+fn peer_is_authorized(
+    peer_uid: u32,
+    peer_gid: u32,
+    peer_pid: Option<i32>,
+    socket_owner_uid: u32,
+    socket_group_gid: u32,
+) -> bool {
+    if peer_uid == 0 || peer_uid == socket_owner_uid || peer_gid == socket_group_gid {
+        return true;
+    }
+    let Some(peer_pid) = peer_pid.filter(|pid| *pid > 0) else {
+        return false;
+    };
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{peer_pid}/status")) else {
+        return false;
+    };
+    proc_status_has_identity(&status, peer_uid, socket_group_gid)
+}
+
+fn proc_status_has_identity(status: &str, expected_uid: u32, required_gid: u32) -> bool {
+    let real_uid_matches = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<u32>().ok())
+        == Some(expected_uid);
+    if !real_uid_matches {
+        return false;
+    }
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Groups:"))
+        .is_some_and(|groups| {
+            groups
+                .split_whitespace()
+                .filter_map(|value| value.parse::<u32>().ok())
+                .any(|gid| gid == required_gid)
+        })
+}
+
+async fn dispatch(
+    command: DaemonCommand,
+    peer_uid: u32,
+    store: &Arc<Mutex<StateStore>>,
+    inhibitor: &Arc<Mutex<SleepInhibitor>>,
+    runtime: &WorkerRuntime,
+) -> Response {
+    match dispatch_inner(command, peer_uid, store, inhibitor, runtime).await {
+        Ok(response) => response,
+        Err(DaemonRequestError::NotFound(message)) => error(ErrorCode::NotFound, message),
+        Err(DaemonRequestError::InvalidRequest(message)) => {
+            error(ErrorCode::InvalidRequest, message)
+        }
+        Err(DaemonRequestError::InvalidState(message)) => error(ErrorCode::InvalidState, message),
+        Err(DaemonRequestError::ActiveJobs(message)) => error(ErrorCode::ShuttingDown, message),
+        Err(DaemonRequestError::Storage(storage_error)) => {
+            error(ErrorCode::Storage, storage_error.to_string())
+        }
+    }
+}
+
+async fn dispatch_inner(
+    command: DaemonCommand,
+    peer_uid: u32,
+    store: &Arc<Mutex<StateStore>>,
+    inhibitor: &Arc<Mutex<SleepInhibitor>>,
+    runtime: &WorkerRuntime,
+) -> Result<Response, DaemonRequestError> {
+    match command {
+        DaemonCommand::Ping => Ok(Response::Pong {
+            protocol_version: IPC_PROTOCOL_VERSION,
+        }),
+        DaemonCommand::Diagnostics => {
+            let active = inhibitor.lock().await.is_active();
+            Ok(Response::Diagnostics {
+                diagnostics: power::diagnostics(active).await,
+            })
+        }
+        DaemonCommand::CreateJob { job } => {
+            let (normalized_scopes, work_units) = validate_create_job(&job)?;
+            let now = now_unix_ms();
+            let job = ScanJob {
+                schema_version: STATE_SCHEMA_VERSION,
+                application_version: env!("CARGO_PKG_VERSION").into(),
+                id: generate_job_id(now),
+                name: job.name,
+                created_at_unix_ms: now,
+                updated_at_unix_ms: now,
+                original_authorized_scopes: job.authorized_scopes.clone(),
+                normalized_authorized_scopes: normalized_scopes,
+                profile: job.profile,
+                timing: job.timing,
+                work_units,
+                state: JobState::Created,
+                resume_state: None,
+                current_stage: None,
+                current_task_id: None,
+                tasks: BTreeMap::new(),
+                parsed_live_hosts: Vec::new(),
+                parsed_ports_and_services: Vec::new(),
+                partial_results: Vec::new(),
+                network: None,
+                cancellation_requested: false,
+                pause_requested: false,
+                sleep_inhibitor_active: false,
+                export_complete: false,
+                error_category: None,
+                last_error: None,
+            };
+            store.lock().await.save_job(&job)?;
+            Ok(Response::Job { job: Box::new(job) })
+        }
+        DaemonCommand::StartJob {
+            job_id,
+            confirmed_authorized,
+        } => {
+            if !confirmed_authorized {
+                return Err(DaemonRequestError::InvalidRequest(
+                    "an immediate explicit authorization confirmation is required".into(),
+                ));
+            }
+            let job = load_job(store, &job_id).await?;
+            if !matches!(
+                job.state,
+                JobState::Created
+                    | JobState::Interrupted
+                    | JobState::RetryScheduled
+                    | JobState::Recovering
+            ) {
+                return Err(DaemonRequestError::InvalidState(format!(
+                    "job {} cannot start from {:?}",
+                    job.id, job.state
+                )));
+            }
+            {
+                let mut running = runtime.running.lock().await;
+                if !running.insert(job.id.clone()) {
+                    return Err(DaemonRequestError::InvalidState(format!(
+                        "job {} is already running",
+                        job.id
+                    )));
+                }
+            }
+            let runtime = runtime.clone();
+            let scheduled_id = job.id.clone();
+            tokio::spawn(async move {
+                if let Err(error) = run_job(runtime.clone(), scheduled_id.clone()).await {
+                    log_daemon(
+                        "error",
+                        "background_job_failed",
+                        Some(&scheduled_id),
+                        Some(&format!("{error:#}")),
+                    );
+                }
+                runtime.running.lock().await.remove(&scheduled_id);
+            });
+            Ok(Response::Job { job: Box::new(job) })
+        }
+        DaemonCommand::ListJobs => {
+            let jobs = store.lock().await.list_jobs()?;
+            Ok(Response::Jobs { jobs })
+        }
+        DaemonCommand::GetJob { job_id } => {
+            let job = load_job(store, &job_id).await?;
+            Ok(Response::Job { job: Box::new(job) })
+        }
+        DaemonCommand::GetProgress { job_id } => {
+            let job = load_job(store, &job_id).await?;
+            Ok(Response::Progress {
+                progress: summarize_progress(&job),
+            })
+        }
+        DaemonCommand::ExportJob { job_id } => {
+            let job = load_job(store, &job_id).await?;
+            tokio::fs::create_dir_all(&runtime.export_directory)
+                .await
+                .map_err(|error| {
+                    DaemonRequestError::InvalidState(format!(
+                        "create export directory failed: {error}"
+                    ))
+                })?;
+            let path = runtime
+                .export_directory
+                .join(format!("{}-{}.json", job.id, now_unix_ms()));
+            let temporary = path.with_extension("json.tmp");
+            tokio::fs::write(
+                &temporary,
+                serde_json::to_vec_pretty(&job).map_err(StorageError::from)?,
+            )
+            .await
+            .map_err(|error| {
+                DaemonRequestError::InvalidState(format!("write export failed: {error}"))
+            })?;
+            tokio::fs::rename(&temporary, &path)
+                .await
+                .map_err(|error| {
+                    DaemonRequestError::InvalidState(format!("commit export failed: {error}"))
+                })?;
+            Ok(Response::Exported {
+                path: path.to_string_lossy().into_owned(),
+            })
+        }
+        DaemonCommand::PauseJob { job_id } => {
+            let response = mutate_job(store, &job_id, peer_uid, "pause", |job| {
+                job.pause_requested = true;
+                job.transition(JobState::Paused, now_unix_ms())
+                    .map_err(|error| error.to_string())
+            })
+            .await?;
+            apply_inhibitor(store, inhibitor, response, false, peer_uid).await
+        }
+        DaemonCommand::ResumeJob { job_id } => {
+            let response = mutate_job(store, &job_id, peer_uid, "resume", |job| {
+                let next = job
+                    .resume_state
+                    .ok_or_else(|| format!("job {} has no recorded state to resume", job.id))?;
+                job.pause_requested = false;
+                job.transition(next, now_unix_ms())
+                    .map_err(|error| error.to_string())
+            })
+            .await?;
+            apply_inhibitor(store, inhibitor, response, true, peer_uid).await
+        }
+        DaemonCommand::CancelJob { job_id } => {
+            if let Some(sender) = runtime.cancellations.lock().await.get(&job_id) {
+                let _ = sender.send(true);
+            }
+            let response = mutate_job(store, &job_id, peer_uid, "cancel", |job| {
+                job.cancellation_requested = true;
+                job.transition(JobState::Cancelled, now_unix_ms())
+                    .map_err(|error| error.to_string())
+            })
+            .await?;
+            apply_inhibitor(store, inhibitor, response, false, peer_uid).await
+        }
+        DaemonCommand::RetryJob { job_id } => {
+            mutate_job(store, &job_id, peer_uid, "retry", |job| {
+                job.transition(JobState::RetryScheduled, now_unix_ms())
+                    .map_err(|error| error.to_string())
+            })
+            .await
+        }
+        DaemonCommand::AttachTerminal { .. } => Err(DaemonRequestError::InvalidRequest(
+            "terminal attachment must use a streaming connection".into(),
+        )),
+        DaemonCommand::Shutdown { force } => {
+            let active = store.lock().await.list_nonterminal_jobs()?;
+            if !force && !active.is_empty() {
+                return Err(DaemonRequestError::ActiveJobs(format!(
+                    "{} nonterminal job(s) remain; inspect them and retry with an explicit forced stop if interruption is intended",
+                    active.len()
+                )));
+            }
+            if force {
+                let senders = runtime
+                    .cancellations
+                    .lock()
+                    .await
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for sender in senders {
+                    let _ = sender.send(true);
+                }
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !runtime.running.lock().await.is_empty()
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+            inhibitor.lock().await.release_all().await;
+            Ok(Response::Ok)
+        }
+    }
+}
+
+async fn stream_terminal(
+    mut reader: BufReader<UnixStream>,
+    store: &Arc<Mutex<StateStore>>,
+    terminals: &TerminalRegistry,
+    job_id: String,
+    session_id: String,
+    replay_lines: usize,
+    interactive: bool,
+) -> Result<()> {
+    if load_job(store, &job_id).await.is_err() {
+        write_message(
+            reader.get_mut(),
+            &Response::Error {
+                code: ErrorCode::NotFound,
+                message: format!("job {job_id} does not exist"),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+    let hub = match terminals.get_or_open(&job_id).await {
+        Ok(hub) => hub,
+        Err(error) => {
+            write_message(
+                reader.get_mut(),
+                &Response::Error {
+                    code: ErrorCode::Storage,
+                    message: error.to_string(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let mut attachment = match hub.attach(session_id, replay_lines.min(10_000), interactive) {
+        Ok(attachment) => attachment,
+        Err(error) => {
+            write_message(
+                reader.get_mut(),
+                &Response::Error {
+                    code: ErrorCode::InvalidState,
+                    message: error.to_string(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    write_message(
+        reader.get_mut(),
+        &Response::TerminalAttached {
+            replay: std::mem::take(&mut attachment.replay),
+            interactive,
+            detach_key: "Ctrl+]".into(),
+            input_forwarding: "none; pause, resume, and cancel are authenticated daemon commands"
+                .into(),
+        },
+    )
+    .await?;
+    loop {
+        tokio::select! {
+            line = attachment.next_line() => {
+                let Some(line) = line else { break };
+                if write_message(reader.get_mut(), &Response::TerminalLine { line })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            ready = reader.get_mut().readable() => {
+                if ready.is_err() {
+                    break;
+                }
+                let mut input = [0_u8; 1];
+                match reader.get_mut().try_read(&mut input) {
+                    Ok(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_job(runtime: WorkerRuntime, job_id: String) -> Result<()> {
+    let terminal = runtime.terminals.get_or_open(&job_id).await?;
+    let _ = terminal.try_publish(format!("[job {job_id}] daemon scheduler started"));
+    let event = runtime
+        .inhibitor
+        .lock()
+        .await
+        .require_for_job(&job_id)
+        .await;
+    let inhibitor_active = runtime.inhibitor.lock().await.is_active();
+    let _ = terminal.try_publish(format!("[power] sleep inhibitor: {event:?}"));
+
+    initialize_job_tasks(&runtime, &job_id, inhibitor_active).await?;
+    let task_ids = {
+        let store = runtime.store.lock().await;
+        let job = store
+            .load_job(&job_id)?
+            .with_context(|| format!("job {job_id} disappeared"))?;
+        job.tasks.keys().cloned().collect::<Vec<_>>()
+    };
+    let mut errors = false;
+    for task_id in task_ids {
+        let state = runtime
+            .store
+            .lock()
+            .await
+            .load_job(&job_id)?
+            .map(|job| job.state);
+        if matches!(state, Some(JobState::Paused | JobState::Cancelled)) {
+            break;
+        }
+        if !run_task(&runtime, &job_id, &task_id, &terminal).await? {
+            errors = true;
+        }
+    }
+
+    runtime.cancellations.lock().await.remove(&job_id);
+    let mut store = runtime.store.lock().await;
+    let Some(mut job) = store.load_job(&job_id)? else {
+        return Ok(());
+    };
+    if !matches!(job.state, JobState::Paused | JobState::Cancelled) {
+        let previous = job.state;
+        job.transition(JobState::ProcessingResults, now_unix_ms())?;
+        store.record_transition(&job, previous, None, Some("all bounded tasks processed"))?;
+        let previous = job.state;
+        job.transition(
+            if errors {
+                JobState::CompletedWithErrors
+            } else {
+                JobState::Completed
+            },
+            now_unix_ms(),
+        )?;
+        job.sleep_inhibitor_active = false;
+        store.record_transition(&job, previous, None, Some("job scheduler finished"))?;
+    }
+    drop(store);
+    runtime
+        .inhibitor
+        .lock()
+        .await
+        .release_for_job(&job_id)
+        .await;
+    let _ = terminal.try_publish(format!("[job {job_id}] scheduler stopped"));
+    Ok(())
+}
+
+async fn initialize_job_tasks(
+    runtime: &WorkerRuntime,
+    job_id: &str,
+    inhibitor_active: bool,
+) -> Result<()> {
+    let mut store = runtime.store.lock().await;
+    let mut job = store
+        .load_job(job_id)?
+        .with_context(|| format!("job {job_id} does not exist"))?;
+    if job.state == JobState::Created {
+        for next in [
+            JobState::ValidatingScope,
+            JobState::Queued,
+            JobState::ScanningPorts,
+        ] {
+            let previous = job.state;
+            job.transition(next, now_unix_ms())?;
+            store.record_transition(&job, previous, None, Some("daemon scheduler startup"))?;
+        }
+    } else if matches!(job.state, JobState::Interrupted | JobState::RetryScheduled) {
+        let previous = job.state;
+        job.transition(JobState::Recovering, now_unix_ms())?;
+        store.record_transition(&job, previous, None, Some("recover incomplete tasks"))?;
+        let previous = job.state;
+        job.transition(JobState::ScanningPorts, now_unix_ms())?;
+        store.record_transition(&job, previous, None, Some("resume bounded tasks"))?;
+    }
+    job.current_stage = Some(JobState::ScanningPorts);
+    job.sleep_inhibitor_active = inhibitor_active;
+    for (index, work_unit) in job.work_units.clone().into_iter().enumerate() {
+        let task_id = format!("{job_id}-task-{index:06}");
+        job.tasks
+            .entry(task_id.clone())
+            .or_insert_with(|| ScanTask {
+                id: task_id,
+                work_unit,
+                stage: JobState::ScanningPorts,
+                state: TaskState::Pending,
+                retry: RetryRecord {
+                    count: 0,
+                    last_retry_at_unix_ms: None,
+                    next_retry_at_unix_ms: None,
+                    category: None,
+                },
+                worker: None,
+                nmap: None,
+                nmap_executable_path: None,
+                nmap_version: None,
+                command_arguments: Vec::new(),
+                output_paths: None,
+                checkpoint: StageCheckpoint {
+                    process_exited_successfully: false,
+                    accepted_partial_result: false,
+                    output_parsed_and_validated: false,
+                    results_committed: false,
+                    completed_at_unix_ms: None,
+                },
+                error_category: None,
+                last_error: None,
+            });
+    }
+    store.save_job(&job)?;
+    for task in job.tasks.values() {
+        if store.load_task(&task.id)?.is_none() {
+            store.save_task(job_id, task)?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_task(
+    runtime: &WorkerRuntime,
+    job_id: &str,
+    task_id: &str,
+    terminal: &crate::terminal::TerminalHub,
+) -> Result<bool> {
+    let retry_policy = RetryPolicy {
+        maximum_retries: 4,
+        initial_backoff: std::time::Duration::from_secs(10),
+        maximum_backoff: std::time::Duration::from_secs(300),
+        jitter: true,
+    };
+    loop {
+        let (mut job, mut task) = {
+            let store = runtime.store.lock().await;
+            let job = store
+                .load_job(job_id)?
+                .with_context(|| format!("job {job_id} disappeared"))?;
+            let task = job
+                .tasks
+                .get(task_id)
+                .cloned()
+                .with_context(|| format!("task {task_id} disappeared"))?;
+            (job, task)
+        };
+        if matches!(job.state, JobState::Paused | JobState::Cancelled) {
+            return Ok(false);
+        }
+        if task.state == TaskState::Completed && task.checkpoint.is_complete() {
+            return Ok(true);
+        }
+        job.current_task_id = Some(task_id.into());
+        task.state = TaskState::Active;
+        task.error_category = None;
+        task.last_error = None;
+        job.tasks.insert(task_id.into(), task.clone());
+        {
+            let mut store = runtime.store.lock().await;
+            store.save_job(&job)?;
+            store.save_task(job_id, &task)?;
+        }
+        let _ = terminal.try_publish(format!(
+            "[task {task_id}] scanning {} (attempt {})",
+            task.work_unit,
+            task.retry.count + 1
+        ));
+
+        let profile = ScanProfile::parse(&job.profile).context("validated profile disappeared")?;
+        let timing = ScanTiming::parse(&job.timing).context("validated timing disappeared")?;
+        let (cancel_sender, control) = WorkerControl::channel();
+        runtime
+            .cancellations
+            .lock()
+            .await
+            .insert(job_id.into(), cancel_sender);
+        let (process_sender, mut process_receiver) = mpsc::channel(1);
+        let _global_permit = runtime
+            .global_workers
+            .clone()
+            .acquire_owned()
+            .await
+            .context("global worker limiter closed")?;
+        let _profile_permit = runtime
+            .profile_workers
+            .get(&profile)
+            .context("profile worker limiter missing")?
+            .clone()
+            .acquire_owned()
+            .await
+            .context("profile worker limiter closed")?;
+        let spec = WorkerSpec {
+            job_id: job_id.into(),
+            task_id: task_id.into(),
+            target: task.work_unit.clone(),
+            profile,
+            timing,
+            nmap_executable: runtime.nmap_executable.clone(),
+            output_directory: runtime.output_directory.join(job_id),
+            timeout: std::time::Duration::from_secs(60 * 60),
+            cancellation_grace: std::time::Duration::from_secs(15),
+            minimum_free_disk_mb: 1024,
+            terminal: Some(terminal.clone()),
+            process_sender: Some(process_sender),
+        };
+        let worker = tokio::spawn(async move { crate::worker::execute(&spec, control).await });
+        if let Some(identity) = process_receiver.recv().await {
+            task.nmap_executable_path = Some(identity.executable_path.clone());
+            task.nmap = Some(identity.clone());
+            job.tasks.insert(task_id.into(), task.clone());
+            let mut store = runtime.store.lock().await;
+            store.save_job(&job)?;
+            store.save_task(job_id, &task)?;
+            store.record_process(job_id, task_id, "nmap", &identity, now_unix_ms())?;
+        }
+        match worker.await.context("worker task panicked")? {
+            Ok(outcome) => {
+                task.nmap = Some(outcome.process);
+                task.output_paths = Some(outcome.output_paths);
+                task.state = TaskState::Completed;
+                task.checkpoint.process_exited_successfully = true;
+                task.checkpoint.output_parsed_and_validated = true;
+                task.checkpoint.results_committed = true;
+                task.checkpoint.mark_complete(now_unix_ms())?;
+                job.tasks.insert(task_id.into(), task.clone());
+                job.parsed_live_hosts.push(format!(
+                    "{} host(s) up in {}",
+                    outcome.summary.hosts_up, task.work_unit
+                ));
+                let result = StageResult {
+                    id: format!("{task_id}-result"),
+                    job_id: job_id.into(),
+                    task_id: task_id.into(),
+                    stage: task.stage,
+                    recorded_at_unix_ms: now_unix_ms(),
+                    payload: serde_json::json!({
+                        "hosts_up": outcome.summary.hosts_up,
+                        "hosts_down": outcome.summary.hosts_down,
+                    }),
+                };
+                runtime
+                    .store
+                    .lock()
+                    .await
+                    .commit_completed_task(&job, &task, &result)?;
+                let _ = terminal.try_publish(format!("[task {task_id}] checkpoint committed"));
+                return Ok(true);
+            }
+            Err(failure) => {
+                task.retry.category = Some(failure.category);
+                task.error_category = Some(failure.category);
+                task.last_error = Some(failure.message.clone());
+                task.output_paths = failure.output_paths.map(|paths| *paths);
+                task.nmap = failure.process.map(|process| *process);
+                let decision = retry_policy.decide(failure.category, task.retry.count);
+                match decision {
+                    RetryDecision::RetryAfter(delay) => {
+                        task.retry.count += 1;
+                        task.retry.last_retry_at_unix_ms = Some(now_unix_ms());
+                        task.retry.next_retry_at_unix_ms =
+                            Some(now_unix_ms() + delay.as_millis() as i64);
+                        task.state = TaskState::RetryScheduled;
+                        job.tasks.insert(task_id.into(), task.clone());
+                        let mut store = runtime.store.lock().await;
+                        store.save_job(&job)?;
+                        store.save_task(job_id, &task)?;
+                        drop(store);
+                        let _ = terminal.try_publish(format!(
+                            "[task {task_id}] {:?}; retrying in {}s",
+                            failure.category,
+                            delay.as_secs()
+                        ));
+                        tokio::time::sleep(delay).await;
+                    }
+                    RetryDecision::PermanentlyFailed | RetryDecision::AwaitManualRetry => {
+                        task.state = TaskState::Failed;
+                        job.tasks.insert(task_id.into(), task.clone());
+                        let mut store = runtime.store.lock().await;
+                        store.save_job(&job)?;
+                        store.save_task(job_id, &task)?;
+                        let _ = terminal
+                            .try_publish(format!("[task {task_id}] failed: {}", failure.message));
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn mutate_job<F>(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+    actor_uid: u32,
+    action: &str,
+    mutation: F,
+) -> Result<Response, DaemonRequestError>
+where
+    F: FnOnce(&mut ScanJob) -> Result<(), String>,
+{
+    let mut store = store.lock().await;
+    let mut job = store
+        .load_job(job_id)?
+        .ok_or_else(|| DaemonRequestError::NotFound(format!("job {job_id} does not exist")))?;
+    let previous = job.state;
+    mutation(&mut job).map_err(DaemonRequestError::InvalidState)?;
+    store.record_transition(&job, previous, Some(actor_uid), Some(action))?;
+    Ok(Response::Job { job: Box::new(job) })
+}
+
+async fn apply_inhibitor(
+    store: &Arc<Mutex<StateStore>>,
+    inhibitor: &Arc<Mutex<SleepInhibitor>>,
+    response: Response,
+    required: bool,
+    actor_uid: u32,
+) -> Result<Response, DaemonRequestError> {
+    let Response::Job { mut job } = response else {
+        return Ok(response);
+    };
+    let mut inhibitor = inhibitor.lock().await;
+    let event = if required {
+        inhibitor.require_for_job(&job.id).await
+    } else {
+        inhibitor.release_for_job(&job.id).await
+    };
+    job.sleep_inhibitor_active = inhibitor.is_active();
+    drop(inhibitor);
+
+    let detail = match &event {
+        InhibitorEvent::Acquired => serde_json::json!({"state": "acquired"}),
+        InhibitorEvent::Released => serde_json::json!({"state": "released"}),
+        InhibitorEvent::AcquisitionFailed(message) => {
+            job.last_error = Some(format!("sleep inhibitor unavailable: {message}"));
+            serde_json::json!({"state": "acquisition_failed", "message": message})
+        }
+    };
+    let mut store = store.lock().await;
+    store.save_job(&job)?;
+    store.record_audit_event(&AuditEvent {
+        id: format!("power-{}-{}", job.id, now_unix_ms()),
+        job_id: Some(job.id.clone()),
+        actor_uid: Some(actor_uid),
+        action: "sleep_inhibitor".into(),
+        recorded_at_unix_ms: now_unix_ms(),
+        detail,
+    })?;
+    Ok(Response::Job { job })
+}
+
+async fn load_job(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+) -> Result<ScanJob, DaemonRequestError> {
+    validate_identifier(job_id)?;
+    store
+        .lock()
+        .await
+        .load_job(job_id)?
+        .ok_or_else(|| DaemonRequestError::NotFound(format!("job {job_id} does not exist")))
+}
+
+fn validate_create_job(job: &CreateJob) -> Result<(Vec<String>, Vec<String>), DaemonRequestError> {
+    validate_text("job name", &job.name, 128)?;
+    validate_text("profile", &job.profile, 64)?;
+    validate_text("timing", &job.timing, 16)?;
+    if job.authorized_scopes.is_empty() || job.authorized_scopes.len() > 256 {
+        return Err(DaemonRequestError::InvalidRequest(
+            "authorized_scopes must contain between 1 and 256 entries".into(),
+        ));
+    }
+    for scope in &job.authorized_scopes {
+        validate_text("authorized scope", scope, 128)?;
+        if scope.starts_with('-') {
+            return Err(DaemonRequestError::InvalidRequest(
+                "authorized scopes may not begin with '-'".into(),
+            ));
+        }
+    }
+    if crate::worker::ScanProfile::parse(&job.profile).is_none() {
+        return Err(DaemonRequestError::InvalidRequest(
+            "profile must be discovery, standard, deep_tcp, or cisco_management".into(),
+        ));
+    }
+    if crate::worker::ScanTiming::parse(&job.timing).is_none() {
+        return Err(DaemonRequestError::InvalidRequest(
+            "timing must be between T1 and T5".into(),
+        ));
+    }
+    let normalized = job
+        .authorized_scopes
+        .iter()
+        .map(|scope| crate::scope::normalize_scope(scope).map(|scope| scope.to_string()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| DaemonRequestError::InvalidRequest(error.to_string()))?;
+    if !job.allow_remote
+        && normalized.iter().any(|scope| {
+            crate::scope::normalize_scope(scope)
+                .map(|scope| match scope {
+                    ipnet::IpNet::V4(network) => {
+                        !network.network().is_loopback() || !network.broadcast().is_loopback()
+                    }
+                    ipnet::IpNet::V6(network) => !network.network().is_loopback(),
+                })
+                .unwrap_or(true)
+        })
+    {
+        return Err(DaemonRequestError::InvalidRequest(
+            "remote scope refused; explicit allow_remote authorization is required".into(),
+        ));
+    }
+    let work_units = crate::scope::bounded_work_units(&job.authorized_scopes)
+        .map_err(|error| DaemonRequestError::InvalidRequest(error.to_string()))?
+        .into_iter()
+        .map(|unit| unit.to_string())
+        .collect();
+    Ok((normalized, work_units))
+}
+
+fn validate_identifier(value: &str) -> Result<(), DaemonRequestError> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(DaemonRequestError::InvalidRequest(
+            "invalid job identifier".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_text(name: &str, value: &str, maximum: usize) -> Result<(), DaemonRequestError> {
+    if value.trim().is_empty() || value.len() > maximum || value.chars().any(char::is_control) {
+        return Err(DaemonRequestError::InvalidRequest(format!(
+            "{name} must be nonempty, contain no control characters, and be at most {maximum} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn error(code: ErrorCode, message: String) -> Response {
+    Response::Error { code, message }
+}
+
+fn log_daemon(severity: &str, event: &str, job_id: Option<&str>, message: Option<&str>) {
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "timestamp_unix_ms": now_unix_ms(),
+            "severity": severity,
+            "event": event,
+            "job_id": job_id,
+            "message": message,
+        })
+    );
+}
+
+fn summarize_progress(job: &ScanJob) -> JobProgress {
+    let count = |state| {
+        job.tasks
+            .values()
+            .filter(|task| task.state == state)
+            .count()
+    };
+    JobProgress {
+        job_id: job.id.clone(),
+        state: job.state,
+        current_stage: job.current_stage,
+        current_task_id: job.current_task_id.clone(),
+        total_tasks: job.tasks.len(),
+        completed_tasks: count(TaskState::Completed),
+        active_tasks: count(TaskState::Active),
+        pending_tasks: count(TaskState::Pending),
+        failed_tasks: count(TaskState::Failed),
+        retry_scheduled_tasks: count(TaskState::RetryScheduled),
+        sleep_inhibitor_active: job.sleep_inhibitor_active,
+    }
+}
+
+fn generate_job_id(now: i64) -> String {
+    let mut random = [0_u8; 8];
+    rand::thread_rng().fill_bytes(&mut random);
+    format!("job-{now}-{}", hex::encode(random))
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(i64::MAX)
+}
+
+fn prepare_parent(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("{} has no parent directory", path.display()))?;
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create runtime directory {}", parent.display()))?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+async fn remove_stale_socket(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    if UnixStream::connect(path).await.is_ok() {
+        bail!("another daemon is already listening at {}", path.display());
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() {
+        bail!(
+            "refusing to replace non-socket control path {}",
+            path.display()
+        );
+    }
+    std::fs::remove_file(path)
+        .with_context(|| format!("remove stale control socket {}", path.display()))?;
+    Ok(())
+}
+
+#[derive(Debug)]
+enum DaemonRequestError {
+    NotFound(String),
+    InvalidRequest(String),
+    InvalidState(String),
+    ActiveJobs(String),
+    Storage(StorageError),
+}
+
+impl From<StorageError> for DaemonRequestError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::ipc::{open_stream, send_request, DaemonCommand, Request, Response};
+
+    use super::*;
+
+    #[test]
+    fn rejects_unbounded_or_control_character_input() {
+        let invalid = CreateJob {
+            name: "bad\nname".into(),
+            authorized_scopes: vec!["127.0.0.1/32".into()],
+            allow_remote: false,
+            profile: "standard".into(),
+            timing: "T3".into(),
+        };
+        assert!(validate_create_job(&invalid).is_err());
+    }
+
+    #[test]
+    fn retry_is_allowed_only_from_supported_states() {
+        let mut failed = test_job(JobState::Failed);
+        failed
+            .transition(JobState::RetryScheduled, now_unix_ms())
+            .unwrap();
+        let mut completed = test_job(JobState::Completed);
+        assert!(completed
+            .transition(JobState::RetryScheduled, now_unix_ms())
+            .is_err());
+    }
+
+    #[test]
+    fn supplementary_socket_group_authorizes_matching_peer_identity() {
+        let status = "Name:\tnetsecops\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t20 27 157 1000\n";
+        assert!(proc_status_has_identity(status, 1000, 157));
+        assert!(!proc_status_has_identity(status, 1001, 157));
+        assert!(!proc_status_has_identity(status, 1000, 999));
+    }
+
+    #[tokio::test]
+    async fn daemon_round_trip_persists_and_controls_jobs() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = DaemonConfig {
+            socket_path: directory.path().join("control.sock"),
+            database_path: directory.path().join("state.sqlite3"),
+            prevent_sleep_during_scan: false,
+            output_directory: directory.path().join("results"),
+            nmap_executable: PathBuf::from("/usr/bin/nmap"),
+            export_directory: directory.path().join("exports"),
+        };
+        let daemon_config = config.clone();
+        let daemon = tokio::spawn(async move { run(daemon_config).await });
+        for _ in 0..100 {
+            if config.socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(config.socket_path.exists());
+        assert_eq!(
+            std::fs::metadata(&config.socket_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o660
+        );
+
+        let created = send_request(
+            &config.socket_path,
+            &Request::new(DaemonCommand::CreateJob {
+                job: CreateJob {
+                    name: "integration".into(),
+                    authorized_scopes: vec!["127.0.0.1/32".into()],
+                    allow_remote: false,
+                    profile: "standard".into(),
+                    timing: "T3".into(),
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        let Response::Job { job } = created else {
+            panic!("expected created job");
+        };
+        let attach_request = || {
+            Request::new(DaemonCommand::AttachTerminal {
+                job_id: job.id.clone(),
+                session_id: "integration-writer".into(),
+                replay_lines: 10,
+                interactive: true,
+            })
+        };
+        let (attachment, attached) = open_stream(&config.socket_path, &attach_request())
+            .await
+            .unwrap();
+        assert!(matches!(attached, Response::TerminalAttached { .. }));
+        let (_, rejected) = open_stream(
+            &config.socket_path,
+            &Request::new(DaemonCommand::AttachTerminal {
+                job_id: job.id.clone(),
+                session_id: "second-writer".into(),
+                replay_lines: 10,
+                interactive: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            rejected,
+            Response::Error {
+                code: ErrorCode::InvalidState,
+                ..
+            }
+        ));
+        drop(attachment);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (reattached, response) = open_stream(
+            &config.socket_path,
+            &Request::new(DaemonCommand::AttachTerminal {
+                job_id: job.id.clone(),
+                session_id: "reattached-writer".into(),
+                replay_lines: 10,
+                interactive: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response, Response::TerminalAttached { .. }));
+        drop(reattached);
+
+        let paused = send_request(
+            &config.socket_path,
+            &Request::new(DaemonCommand::PauseJob {
+                job_id: job.id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(paused, Response::Job { job } if job.state == JobState::Paused));
+        let resumed = send_request(
+            &config.socket_path,
+            &Request::new(DaemonCommand::ResumeJob {
+                job_id: job.id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resumed, Response::Job { job } if job.state == JobState::Created));
+        let listed = send_request(&config.socket_path, &Request::new(DaemonCommand::ListJobs))
+            .await
+            .unwrap();
+        assert!(matches!(listed, Response::Jobs { jobs } if jobs.len() == 1));
+        assert!(matches!(
+            send_request(
+                &config.socket_path,
+                &Request::new(DaemonCommand::Shutdown { force: false }),
+            )
+            .await
+            .unwrap(),
+            Response::Error {
+                code: ErrorCode::ShuttingDown,
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            send_request(
+                &config.socket_path,
+                &Request::new(DaemonCommand::Shutdown { force: true }),
+            )
+            .await
+            .unwrap(),
+            Response::Ok
+        ));
+        daemon.await.unwrap().unwrap();
+        assert!(!config.socket_path.exists());
+
+        let reopened = StateStore::open(&config.database_path).unwrap();
+        assert_eq!(reopened.list_jobs().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn confirmed_job_continues_after_starting_client_disconnects() {
+        let directory = tempfile::tempdir().unwrap();
+        let fake_nmap = directory.path().join("nmap");
+        tokio::fs::write(
+            &fake_nmap,
+            b"#!/bin/sh\nxml=''; normal=''\nwhile [ \"$#\" -gt 0 ]; do\ncase \"$1\" in\n-oX) xml=\"$2\"; shift 2;;\n-oN) normal=\"$2\"; shift 2;;\n*) shift;;\nesac\ndone\necho fake-normal > \"$normal\"\necho '<nmaprun><runstats><finished exit=\"success\"/><hosts up=\"1\" down=\"0\" total=\"1\"/></runstats></nmaprun>' > \"$xml\"\necho fake-worker-output\n",
+        )
+        .await
+        .unwrap();
+        std::fs::set_permissions(&fake_nmap, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = DaemonConfig {
+            socket_path: directory.path().join("control.sock"),
+            database_path: directory.path().join("state.sqlite3"),
+            prevent_sleep_during_scan: false,
+            output_directory: directory.path().join("results"),
+            nmap_executable: fake_nmap,
+            export_directory: directory.path().join("exports"),
+        };
+        let daemon_config = config.clone();
+        let daemon = tokio::spawn(async move { run(daemon_config).await });
+        for _ in 0..100 {
+            if config.socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let created = send_request(
+            &config.socket_path,
+            &Request::new(DaemonCommand::CreateJob {
+                job: CreateJob {
+                    name: "background".into(),
+                    authorized_scopes: vec!["127.0.0.1/32".into()],
+                    allow_remote: false,
+                    profile: "discovery".into(),
+                    timing: "T4".into(),
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        let Response::Job { job } = created else {
+            panic!("expected job");
+        };
+        let job_id = job.id.clone();
+        assert!(matches!(
+            send_request(
+                &config.socket_path,
+                &Request::new(DaemonCommand::StartJob {
+                    job_id: job_id.clone(),
+                    confirmed_authorized: true,
+                }),
+            )
+            .await
+            .unwrap(),
+            Response::Job { .. }
+        ));
+
+        let mut completed = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let response = send_request(
+                &config.socket_path,
+                &Request::new(DaemonCommand::GetJob {
+                    job_id: job_id.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+            if matches!(response, Response::Job { job } if job.state == JobState::Completed) {
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed, "daemon-owned fake scan did not complete");
+        let progress = send_request(
+            &config.socket_path,
+            &Request::new(DaemonCommand::GetProgress {
+                job_id: job_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            progress,
+            Response::Progress { progress }
+                if progress.completed_tasks == 1 && progress.total_tasks == 1
+        ));
+        let exported = send_request(
+            &config.socket_path,
+            &Request::new(DaemonCommand::ExportJob {
+                job_id: job_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        let Response::Exported { path } = exported else {
+            panic!("expected export");
+        };
+        assert!(Path::new(&path).is_file());
+        send_request(
+            &config.socket_path,
+            &Request::new(DaemonCommand::Shutdown { force: false }),
+        )
+        .await
+        .unwrap();
+        daemon.await.unwrap().unwrap();
+    }
+
+    fn test_job(state: JobState) -> ScanJob {
+        ScanJob {
+            schema_version: STATE_SCHEMA_VERSION,
+            application_version: "test".into(),
+            id: "job-test".into(),
+            name: "test".into(),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 1,
+            original_authorized_scopes: vec!["127.0.0.1/32".into()],
+            normalized_authorized_scopes: vec!["127.0.0.1/32".into()],
+            profile: "standard".into(),
+            timing: "T3".into(),
+            work_units: Vec::new(),
+            state,
+            resume_state: None,
+            current_stage: None,
+            current_task_id: None,
+            tasks: BTreeMap::new(),
+            parsed_live_hosts: Vec::new(),
+            parsed_ports_and_services: Vec::new(),
+            partial_results: Vec::new(),
+            network: None,
+            cancellation_requested: false,
+            pause_requested: false,
+            sleep_inhibitor_active: false,
+            export_complete: false,
+            error_category: None,
+            last_error: None,
+        }
+    }
+}

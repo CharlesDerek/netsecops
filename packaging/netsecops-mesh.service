@@ -1,0 +1,18 @@
+[Unit]
+Description=NETSECOPS Security encrypted network audit evidence mesh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/netsecops/mesh.env
+ExecStart=/usr/local/bin/netsecops mesh run --bind ${MESH_BIND} --port ${MESH_PORT}
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=%h
+
+[Install]
+WantedBy=default.target

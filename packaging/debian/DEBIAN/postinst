@@ -1,0 +1,46 @@
+#!/bin/sh
+set -e
+getent group netsecops >/dev/null 2>&1 || addgroup --system netsecops
+
+# Local APT installs normally retain SUDO_USER. PKEXEC_UID and the Linux audit
+# login UID cover common graphical/root-shell installation paths. Unattended
+# upgrades intentionally do not guess an interactive account.
+installing_user="${SUDO_USER:-}"
+if [ -z "$installing_user" ] && [ -n "${PKEXEC_UID:-}" ]; then
+    installing_user="$(getent passwd "$PKEXEC_UID" | cut -d: -f1)"
+fi
+if [ -z "$installing_user" ] && [ -r /proc/self/loginuid ]; then
+    login_uid="$(cat /proc/self/loginuid)"
+    case "$login_uid" in
+        ''|0|4294967295) ;;
+        *) installing_user="$(getent passwd "$login_uid" | cut -d: -f1)" ;;
+    esac
+fi
+if [ -n "$installing_user" ] && [ "$installing_user" != root ] && getent passwd "$installing_user" >/dev/null 2>&1; then
+    adduser "$installing_user" netsecops >/dev/null
+    printf '%s\n' "NetSecOps: authorized local controller user '$installing_user'."
+    printf '%s\n' "NetSecOps: start a new login session before using daemon commands."
+else
+    printf '%s\n' "NetSecOps: no interactive installer user detected. Add controllers with: sudo usermod -aG netsecops USER"
+fi
+
+install -d -o root -g netsecops -m0700 /var/lib/netsecops /var/lib/netsecops/results /var/lib/netsecops/exports
+install -d -o root -g netsecops -m0700 /var/log/netsecops
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl enable netsecops.service >/dev/null
+    if command -v policy-rc.d >/dev/null 2>&1; then
+        if policy-rc.d netsecops restart; then
+            :
+        else
+            policy_status=$?
+            if [ "$policy_status" -eq 101 ]; then
+                printf '%s\n' "NetSecOps: service restart blocked by local policy-rc.d policy."
+                exit 0
+            fi
+        fi
+    fi
+    systemctl restart netsecops.service
+    systemctl is-active --quiet netsecops.service
+fi

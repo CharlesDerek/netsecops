@@ -1,0 +1,933 @@
+//! Bounded daemon-owned Nmap task execution.
+
+use std::{
+    collections::VecDeque,
+    error::Error,
+    fmt,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use nix::{
+    sys::signal::{killpg, Signal},
+    unistd::Pid,
+};
+use quick_xml::{events::Event, Reader};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::{
+    fs::{File, OpenOptions},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    sync::watch,
+    task::JoinHandle,
+    time::{sleep, Instant},
+};
+
+use crate::job::{FailureCategory, OutputPaths, ProcessIdentity, ScanTask, TaskState};
+use crate::terminal::TerminalHub;
+
+const OUTPUT_TAIL_LINES: usize = 1_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanProfile {
+    Discovery,
+    Standard,
+    DeepTcp,
+    CiscoManagement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScanTiming {
+    T1,
+    T2,
+    T3,
+    T4,
+    T5,
+}
+
+impl ScanTiming {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "T1" => Some(Self::T1),
+            "T2" => Some(Self::T2),
+            "T3" => Some(Self::T3),
+            "T4" => Some(Self::T4),
+            "T5" => Some(Self::T5),
+            _ => None,
+        }
+    }
+
+    fn argument(self) -> &'static str {
+        match self {
+            Self::T1 => "-T1",
+            Self::T2 => "-T2",
+            Self::T3 => "-T3",
+            Self::T4 => "-T4",
+            Self::T5 => "-T5",
+        }
+    }
+}
+
+impl ScanProfile {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "discovery" => Some(Self::Discovery),
+            "standard" => Some(Self::Standard),
+            "deep_tcp" => Some(Self::DeepTcp),
+            "cisco_management" => Some(Self::CiscoManagement),
+            _ => None,
+        }
+    }
+
+    pub fn nmap_arguments(self) -> Vec<String> {
+        match self {
+            Self::Discovery => strings(&["-sn", "--max-retries", "2"]),
+            Self::Standard => strings(&[
+                "-sT",
+                "--top-ports",
+                "1000",
+                "-sV",
+                "--max-retries",
+                "2",
+            ]),
+            Self::DeepTcp => strings(&[
+                "-sT",
+                "-p-",
+                "-sV",
+                "--max-retries",
+                "2",
+            ]),
+            Self::CiscoManagement => strings(&[
+                "-sT",
+                "-sU",
+                "-p",
+                "T:22,23,49,80,179,443,830,2000,4786,5000,8080,8443,U:53,67,68,69,123,161,162,500,514,1812,1813,4500",
+                "--max-retries",
+                "2",
+            ]),
+        }
+    }
+
+    pub fn maximum_concurrency(self) -> usize {
+        match self {
+            Self::Discovery => 4,
+            Self::Standard => 2,
+            Self::DeepTcp | Self::CiscoManagement => 1,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkerSpec {
+    pub job_id: String,
+    pub task_id: String,
+    pub target: String,
+    pub profile: ScanProfile,
+    pub timing: ScanTiming,
+    pub nmap_executable: PathBuf,
+    pub output_directory: PathBuf,
+    pub timeout: Duration,
+    pub cancellation_grace: Duration,
+    pub minimum_free_disk_mb: u64,
+    pub terminal: Option<TerminalHub>,
+    pub process_sender: Option<tokio::sync::mpsc::Sender<ProcessIdentity>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerControl {
+    cancellation: watch::Receiver<bool>,
+}
+
+impl WorkerControl {
+    pub fn channel() -> (watch::Sender<bool>, Self) {
+        let (sender, cancellation) = watch::channel(false);
+        (sender, Self { cancellation })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NmapSummary {
+    pub hosts_up: u64,
+    pub hosts_down: u64,
+    pub finished_successfully: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerOutcome {
+    pub process: ProcessIdentity,
+    pub output_paths: OutputPaths,
+    pub summary: NmapSummary,
+    pub recent_output: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction {
+    KeepCompleted,
+    ReAdoptRunningProcess,
+    RestartIncompleteTask,
+}
+
+#[derive(Debug)]
+pub struct WorkerFailure {
+    pub category: FailureCategory,
+    pub message: String,
+    pub process: Option<Box<ProcessIdentity>>,
+    pub output_paths: Option<Box<OutputPaths>>,
+}
+
+impl fmt::Display for WorkerFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{:?}: {}", self.category, self.message)
+    }
+}
+
+impl Error for WorkerFailure {}
+
+pub async fn execute(
+    spec: &WorkerSpec,
+    mut control: WorkerControl,
+) -> Result<WorkerOutcome, WorkerFailure> {
+    validate_identifier(&spec.job_id)?;
+    validate_identifier(&spec.task_id)?;
+    crate::scope::normalize_scope(&spec.target).map_err(|error| {
+        failure(
+            FailureCategory::UnauthorizedScope,
+            error.to_string(),
+            None,
+            None,
+        )
+    })?;
+    let executable = std::fs::canonicalize(&spec.nmap_executable).map_err(|error| {
+        failure(
+            FailureCategory::NmapMissing,
+            format!("cannot resolve {}: {error}", spec.nmap_executable.display()),
+            None,
+            None,
+        )
+    })?;
+    let (paths, terminal_log) = prepare_output(spec).await?;
+    append_structured_event(&paths, spec, "info", None, "worker task started").await;
+    let mut arguments = spec.profile.nmap_arguments();
+    arguments.push(spec.timing.argument().into());
+    arguments.extend([
+        "-oX".into(),
+        paths.xml.clone(),
+        "-oN".into(),
+        paths.normal.clone(),
+        spec.target.clone(),
+    ]);
+    let mut worker_token = [0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut worker_token);
+    let worker_token = hex::encode(worker_token);
+
+    let mut command = Command::new(&executable);
+    command
+        .args(&arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("NETSECOPS_WORKER_TOKEN", &worker_token)
+        .kill_on_drop(false);
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|error| {
+        failure(
+            FailureCategory::NmapExecutionFailure,
+            format!("cannot execute {}: {error}", executable.display()),
+            None,
+            Some(paths.clone()),
+        )
+    })?;
+    let pid = child.id().ok_or_else(|| {
+        failure(
+            FailureCategory::ProcessUnexpectedlyExited,
+            "spawned Nmap has no process ID".into(),
+            None,
+            Some(paths.clone()),
+        )
+    })?;
+    let identity =
+        read_process_identity(pid, &executable, &arguments, worker_token).map_err(|error| {
+            failure(
+                FailureCategory::ProcessUnexpectedlyExited,
+                error,
+                None,
+                Some(paths.clone()),
+            )
+        })?;
+    if let Some(sender) = &spec.process_sender {
+        let _ = sender.send(identity.clone()).await;
+    }
+    let stdout = child.stdout.take().ok_or_else(|| {
+        failure(
+            FailureCategory::NmapExecutionFailure,
+            "Nmap stdout was not captured".into(),
+            Some(identity.clone()),
+            Some(paths.clone()),
+        )
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        failure(
+            FailureCategory::NmapExecutionFailure,
+            "Nmap stderr was not captured".into(),
+            Some(identity.clone()),
+            Some(paths.clone()),
+        )
+    })?;
+    let stdout_task = consume_output(
+        stdout,
+        terminal_log.clone(),
+        "stdout",
+        spec.terminal.clone(),
+    );
+    let stderr_task = consume_output(stderr, terminal_log, "stderr", spec.terminal.clone());
+
+    let deadline = sleep(spec.timeout);
+    tokio::pin!(deadline);
+    let status = tokio::select! {
+        status = child.wait() => status.map_err(|error| failure(
+            FailureCategory::ProcessUnexpectedlyExited,
+            format!("wait for Nmap failed: {error}"),
+            Some(identity.clone()),
+            Some(paths.clone()),
+        ))?,
+        _ = &mut deadline => {
+            terminate_process_group(&mut child, pid, spec.cancellation_grace).await;
+            append_structured_event(&paths, spec, "error", Some(FailureCategory::NmapTimeout), "worker timeout").await;
+            return Err(failure(
+                FailureCategory::NmapTimeout,
+                format!("Nmap exceeded its {} second timeout", spec.timeout.as_secs()),
+                Some(identity),
+                Some(paths),
+            ));
+        }
+        changed = control.cancellation.changed() => {
+            if changed.is_ok() && *control.cancellation.borrow() {
+                terminate_process_group(&mut child, pid, spec.cancellation_grace).await;
+                append_structured_event(&paths, spec, "info", Some(FailureCategory::UserCancelled), "worker cancelled").await;
+                return Err(failure(
+                    FailureCategory::UserCancelled,
+                    "worker cancellation was requested".into(),
+                    Some(identity),
+                    Some(paths),
+                ));
+            }
+            child.wait().await.map_err(|error| failure(
+                FailureCategory::ProcessUnexpectedlyExited,
+                format!("wait for Nmap failed: {error}"),
+                Some(identity.clone()),
+                Some(paths.clone()),
+            ))?
+        }
+    };
+
+    let recent_output = join_output(stdout_task, stderr_task).await;
+    if !status.success() {
+        append_structured_event(
+            &paths,
+            spec,
+            "error",
+            Some(FailureCategory::NmapExecutionFailure),
+            "Nmap exited unsuccessfully",
+        )
+        .await;
+        return Err(failure(
+            FailureCategory::NmapExecutionFailure,
+            format!("Nmap exited with status {status}"),
+            Some(identity),
+            Some(paths),
+        ));
+    }
+    let summary = parse_nmap_xml(Path::new(&paths.xml))
+        .await
+        .map_err(|message| {
+            failure(
+                FailureCategory::OutputParseFailure,
+                message,
+                Some(identity.clone()),
+                Some(paths.clone()),
+            )
+        })?;
+    if !summary.finished_successfully {
+        append_structured_event(
+            &paths,
+            spec,
+            "error",
+            Some(FailureCategory::CorruptOutput),
+            "Nmap completion marker was invalid",
+        )
+        .await;
+        return Err(failure(
+            FailureCategory::CorruptOutput,
+            "Nmap XML does not contain a successful run completion marker".into(),
+            Some(identity),
+            Some(paths),
+        ));
+    }
+    append_structured_event(&paths, spec, "info", None, "worker checkpoint validated").await;
+    Ok(WorkerOutcome {
+        process: identity,
+        output_paths: paths,
+        summary,
+        recent_output,
+    })
+}
+
+async fn append_structured_event(
+    paths: &OutputPaths,
+    spec: &WorkerSpec,
+    severity: &str,
+    category: Option<FailureCategory>,
+    message: &str,
+) {
+    let event = serde_json::json!({
+        "timestamp_unix_ms": timestamp_unix_ms(),
+        "job_id": spec.job_id,
+        "task_id": spec.task_id,
+        "stage": "scanning_ports",
+        "severity": severity,
+        "error_category": category,
+        "message": message,
+    });
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.structured_log)
+        .await
+    {
+        if let Ok(mut encoded) = serde_json::to_vec(&event) {
+            encoded.push(b'\n');
+            let _ = file.write_all(&encoded).await;
+        }
+    }
+}
+
+pub fn verify_process_identity(expected: &ProcessIdentity) -> Result<bool, String> {
+    let proc_root = PathBuf::from(format!("/proc/{}", expected.pid));
+    if !proc_root.exists() {
+        return Ok(false);
+    }
+    let actual_executable = std::fs::read_link(proc_root.join("exe"))
+        .map_err(|error| format!("read process executable: {error}"))?;
+    let actual_start = process_start_time(expected.pid)?;
+    let actual_group = process_group_id(expected.pid)?;
+    let command_line = std::fs::read(proc_root.join("cmdline"))
+        .map_err(|error| format!("read process command line: {error}"))?;
+    let environment = std::fs::read(proc_root.join("environ"))
+        .map_err(|error| format!("read process environment: {error}"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&command_line);
+    let actual_command_hash = hex::encode(hasher.finalize());
+    Ok(
+        actual_executable.as_path() == Path::new(&expected.executable_path)
+            && actual_start == expected.start_time_ticks
+            && actual_group == expected.process_group_id
+            && actual_command_hash == expected.command_line_hash
+            && environment.split(|byte| *byte == 0).any(|entry| {
+                entry == format!("NETSECOPS_WORKER_TOKEN={}", expected.worker_token).as_bytes()
+            }),
+    )
+}
+
+pub fn recovery_action(task: &ScanTask) -> Result<RecoveryAction, String> {
+    if task.state == TaskState::Completed && task.checkpoint.is_complete() {
+        return Ok(RecoveryAction::KeepCompleted);
+    }
+    if let Some(process) = &task.nmap {
+        if verify_process_identity(process)? {
+            return Ok(RecoveryAction::ReAdoptRunningProcess);
+        }
+    }
+    Ok(RecoveryAction::RestartIncompleteTask)
+}
+
+pub fn terminate_verified_process_group(expected: &ProcessIdentity) -> Result<bool, String> {
+    if !verify_process_identity(expected)? {
+        return Ok(false);
+    }
+    killpg(Pid::from_raw(expected.process_group_id), Signal::SIGTERM)
+        .map_err(|error| format!("terminate verified process group: {error}"))?;
+    Ok(true)
+}
+
+pub async fn parse_nmap_xml(path: &Path) -> Result<NmapSummary, String> {
+    let xml = tokio::fs::read(path)
+        .await
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    let mut reader = Reader::from_reader(xml.as_slice());
+    let mut saw_root = false;
+    let mut hosts_up = None;
+    let mut hosts_down = None;
+    let mut finished_successfully = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) if event.name().as_ref() == b"nmaprun" => saw_root = true,
+            Ok(Event::Empty(event)) if event.name().as_ref() == b"hosts" => {
+                for attribute in event.attributes().flatten() {
+                    let value = String::from_utf8_lossy(attribute.value.as_ref());
+                    match attribute.key.as_ref() {
+                        b"up" => hosts_up = value.parse().ok(),
+                        b"down" => hosts_down = value.parse().ok(),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Empty(event)) if event.name().as_ref() == b"finished" => {
+                for attribute in event.attributes().flatten() {
+                    if attribute.key.as_ref() == b"exit" && attribute.value.as_ref() == b"success" {
+                        finished_successfully = true;
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(error) => return Err(format!("parse {}: {error}", path.display())),
+            _ => {}
+        }
+    }
+    if !saw_root {
+        return Err(format!("{} is not an Nmap XML document", path.display()));
+    }
+    Ok(NmapSummary {
+        hosts_up: hosts_up.unwrap_or(0),
+        hosts_down: hosts_down.unwrap_or(0),
+        finished_successfully,
+    })
+}
+
+async fn prepare_output(spec: &WorkerSpec) -> Result<(OutputPaths, PathBuf), WorkerFailure> {
+    tokio::fs::create_dir_all(&spec.output_directory)
+        .await
+        .map_err(|error| failure(FailureCategory::DiskFull, error.to_string(), None, None))?;
+    std::fs::set_permissions(
+        &spec.output_directory,
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .map_err(|error| {
+        failure(
+            FailureCategory::PermissionFailure,
+            error.to_string(),
+            None,
+            None,
+        )
+    })?;
+    let root = std::fs::canonicalize(&spec.output_directory).map_err(|error| {
+        failure(
+            FailureCategory::PermissionFailure,
+            error.to_string(),
+            None,
+            None,
+        )
+    })?;
+    let filesystem = nix::sys::statvfs::statvfs(&root).map_err(|error| {
+        failure(
+            FailureCategory::InsufficientDiskSpace,
+            format!("inspect free disk space: {error}"),
+            None,
+            None,
+        )
+    })?;
+    let free_mb = filesystem
+        .blocks_available()
+        .saturating_mul(filesystem.block_size())
+        / (1024 * 1024);
+    if free_mb < spec.minimum_free_disk_mb {
+        return Err(failure(
+            FailureCategory::InsufficientDiskSpace,
+            format!(
+                "{} MiB free is below the configured {} MiB minimum",
+                free_mb, spec.minimum_free_disk_mb
+            ),
+            None,
+            None,
+        ));
+    }
+    let base = root.join(format!("{}-{}", spec.job_id, spec.task_id));
+    let xml = base.with_extension("xml");
+    let normal = base.with_extension("nmap");
+    let structured = base.with_extension("jsonl");
+    let terminal = base.with_extension("terminal.log");
+    for path in [&xml, &normal, &structured, &terminal] {
+        if !path.starts_with(&root) {
+            return Err(failure(
+                FailureCategory::ConfigurationError,
+                "output path escaped configured directory".into(),
+                None,
+                None,
+            ));
+        }
+    }
+    File::create(&structured)
+        .await
+        .map_err(|error| failure(FailureCategory::DiskFull, error.to_string(), None, None))?;
+    File::create(&terminal)
+        .await
+        .map_err(|error| failure(FailureCategory::DiskFull, error.to_string(), None, None))?;
+    Ok((
+        OutputPaths {
+            xml: path_string(&xml),
+            normal: path_string(&normal),
+            structured_log: path_string(&structured),
+            terminal_log: path_string(&terminal),
+        },
+        terminal,
+    ))
+}
+
+fn consume_output<R>(
+    stream: R,
+    log_path: PathBuf,
+    label: &'static str,
+    terminal: Option<TerminalHub>,
+) -> JoinHandle<Vec<String>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut tail = VecDeque::with_capacity(OUTPUT_TAIL_LINES);
+        let mut lines = BufReader::new(stream).lines();
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .await
+            .ok();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let rendered = format!("[{label}] {line}");
+            if let Some(terminal) = &terminal {
+                let _ = terminal.try_publish(rendered.clone());
+            }
+            if let Some(log) = &mut log {
+                let _ = log.write_all(format!("{rendered}\n").as_bytes()).await;
+            }
+            if tail.len() == OUTPUT_TAIL_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(rendered);
+        }
+        tail.into()
+    })
+}
+
+async fn join_output(
+    stdout: JoinHandle<Vec<String>>,
+    stderr: JoinHandle<Vec<String>>,
+) -> Vec<String> {
+    let mut combined = stdout.await.unwrap_or_default();
+    combined.extend(stderr.await.unwrap_or_default());
+    if combined.len() > OUTPUT_TAIL_LINES {
+        combined.drain(..combined.len() - OUTPUT_TAIL_LINES);
+    }
+    combined
+}
+
+async fn terminate_process_group(child: &mut Child, pid: u32, grace: Duration) {
+    let group = Pid::from_raw(pid as i32);
+    let _ = killpg(group, Signal::SIGTERM);
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => sleep(Duration::from_millis(50)).await,
+            _ => break,
+        }
+    }
+    let _ = killpg(group, Signal::SIGKILL);
+    let _ = child.wait().await;
+}
+
+fn read_process_identity(
+    pid: u32,
+    executable: &Path,
+    arguments: &[String],
+    worker_token: String,
+) -> Result<ProcessIdentity, String> {
+    let mut command_line = Vec::new();
+    command_line.extend(executable.as_os_str().as_encoded_bytes());
+    command_line.push(0);
+    for argument in arguments {
+        command_line.extend(argument.as_bytes());
+        command_line.push(0);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(command_line);
+    Ok(ProcessIdentity {
+        pid,
+        process_group_id: process_group_id(pid)?,
+        start_time_ticks: process_start_time(pid)?,
+        executable_path: path_string(executable),
+        command_line_hash: hex::encode(hasher.finalize()),
+        worker_token,
+    })
+}
+
+fn process_start_time(pid: u32) -> Result<u64, String> {
+    proc_stat_field(pid, 19)?
+        .parse()
+        .map_err(|error| format!("parse process start time: {error}"))
+}
+
+fn process_group_id(pid: u32) -> Result<i32, String> {
+    proc_stat_field(pid, 2)?
+        .parse()
+        .map_err(|error| format!("parse process group: {error}"))
+}
+
+fn proc_stat_field(pid: u32, index_after_command: usize) -> Result<String, String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|error| format!("read process stat: {error}"))?;
+    let command_end = stat
+        .rfind(')')
+        .ok_or_else(|| "process stat has no command terminator".to_owned())?;
+    stat[command_end + 1..]
+        .split_whitespace()
+        .nth(index_after_command)
+        .map(str::to_owned)
+        .ok_or_else(|| "process stat is missing required identity fields".into())
+}
+
+fn validate_identifier(value: &str) -> Result<(), WorkerFailure> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(failure(
+            FailureCategory::ConfigurationError,
+            "job and task identifiers may contain only ASCII letters, digits, '-' and '_'".into(),
+            None,
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn failure(
+    category: FailureCategory,
+    message: String,
+    process: Option<ProcessIdentity>,
+    output_paths: Option<OutputPaths>,
+) -> WorkerFailure {
+    WorkerFailure {
+        category,
+        message,
+        process: process.map(Box::new),
+        output_paths: output_paths.map(Box::new),
+    }
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).into()).collect()
+}
+
+pub fn timestamp_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::job::{JobState, RetryRecord, StageCheckpoint};
+
+    use super::*;
+
+    #[test]
+    fn profiles_do_not_accept_unstructured_arguments() {
+        let standard = ScanProfile::Standard.nmap_arguments();
+        assert_eq!(standard[0], "-sT");
+        assert!(standard.contains(&"--top-ports".into()));
+        assert!(!standard.iter().any(|argument| argument.contains("script")));
+    }
+
+    #[tokio::test]
+    async fn valid_and_corrupt_xml_are_distinguished() {
+        let directory = tempfile::tempdir().unwrap();
+        let valid = directory.path().join("valid.xml");
+        tokio::fs::write(
+            &valid,
+            br#"<?xml version="1.0"?><nmaprun><runstats><finished exit="success"/><hosts up="2" down="3" total="5"/></runstats></nmaprun>"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            parse_nmap_xml(&valid).await.unwrap(),
+            NmapSummary {
+                hosts_up: 2,
+                hosts_down: 3,
+                finished_successfully: true
+            }
+        );
+        let corrupt = directory.path().join("corrupt.xml");
+        tokio::fs::write(&corrupt, b"<not-nmap/>").await.unwrap();
+        assert!(parse_nmap_xml(&corrupt).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancellation_terminates_the_process_group() {
+        let directory = tempfile::tempdir().unwrap();
+        let fake_nmap = directory.path().join("nmap");
+        tokio::fs::write(
+            &fake_nmap,
+            b"#!/bin/sh\ntrap 'exit 0' TERM\nwhile true; do echo running; sleep 1; done\n",
+        )
+        .await
+        .unwrap();
+        std::fs::set_permissions(&fake_nmap, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spec = WorkerSpec {
+            job_id: "job-test".into(),
+            task_id: "task-test".into(),
+            target: "127.0.0.1/32".into(),
+            profile: ScanProfile::Discovery,
+            timing: ScanTiming::T4,
+            nmap_executable: fake_nmap,
+            output_directory: directory.path().join("output"),
+            timeout: Duration::from_secs(30),
+            cancellation_grace: Duration::from_secs(2),
+            minimum_free_disk_mb: 0,
+            terminal: None,
+            process_sender: None,
+        };
+        let (sender, control) = WorkerControl::channel();
+        let worker = tokio::spawn(async move { execute(&spec, control).await });
+        sleep(Duration::from_millis(100)).await;
+        sender.send(true).unwrap();
+        let failure = worker.await.unwrap().unwrap_err();
+        assert_eq!(failure.category, FailureCategory::UserCancelled);
+        let identity = failure.process.unwrap();
+        assert!(!verify_process_identity(&identity).unwrap());
+    }
+
+    #[tokio::test]
+    async fn detaching_viewer_does_not_stop_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let fake_nmap = directory.path().join("nmap");
+        tokio::fs::write(
+            &fake_nmap,
+            b"#!/bin/sh\nxml=''; normal=''\nwhile [ \"$#\" -gt 0 ]; do\ncase \"$1\" in\n-oX) xml=\"$2\"; shift 2;;\n-oN) normal=\"$2\"; shift 2;;\n*) shift;;\nesac\ndone\necho before-detach\nsleep 0.1\necho normal > \"$normal\"\necho '<nmaprun><runstats><finished exit=\"success\"/><hosts up=\"1\" down=\"0\" total=\"1\"/></runstats></nmaprun>' > \"$xml\"\necho after-detach\n",
+        )
+        .await
+        .unwrap();
+        std::fs::set_permissions(&fake_nmap, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let terminal = TerminalHub::open(
+            directory.path().join("terminal.log"),
+            crate::terminal::TerminalConfig::default(),
+        )
+        .await
+        .unwrap();
+        let viewer = terminal.attach("viewer".into(), 0, false).unwrap();
+        let spec = WorkerSpec {
+            job_id: "job-detach".into(),
+            task_id: "task-detach".into(),
+            target: "127.0.0.1/32".into(),
+            profile: ScanProfile::Discovery,
+            timing: ScanTiming::T4,
+            nmap_executable: fake_nmap,
+            output_directory: directory.path().join("output"),
+            timeout: Duration::from_secs(5),
+            cancellation_grace: Duration::from_secs(1),
+            minimum_free_disk_mb: 0,
+            terminal: Some(terminal),
+            process_sender: None,
+        };
+        let (_, control) = WorkerControl::channel();
+        let worker = tokio::spawn(async move { execute(&spec, control).await });
+        sleep(Duration::from_millis(25)).await;
+        drop(viewer);
+        let outcome = worker.await.unwrap().unwrap();
+        assert!(outcome.summary.finished_successfully);
+    }
+
+    #[tokio::test]
+    async fn unrelated_process_is_not_adopted_when_token_differs() {
+        let executable = std::fs::canonicalize("/bin/sleep").unwrap();
+        let arguments = vec!["5".to_owned()];
+        let mut child = Command::new(&executable)
+            .args(&arguments)
+            .env("NETSECOPS_WORKER_TOKEN", "actual-token")
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let expected =
+            read_process_identity(pid, &executable, &arguments, "different-token".into()).unwrap();
+        assert!(!verify_process_identity(&expected).unwrap());
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn insufficient_disk_space_fails_before_process_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let spec = WorkerSpec {
+            job_id: "job-disk".into(),
+            task_id: "task-disk".into(),
+            target: "127.0.0.1/32".into(),
+            profile: ScanProfile::Discovery,
+            timing: ScanTiming::T4,
+            nmap_executable: std::fs::canonicalize("/bin/true").unwrap(),
+            output_directory: directory.path().join("output"),
+            timeout: Duration::from_secs(1),
+            cancellation_grace: Duration::from_secs(1),
+            minimum_free_disk_mb: u64::MAX,
+            terminal: None,
+            process_sender: None,
+        };
+        let (_, control) = WorkerControl::channel();
+        let failure = execute(&spec, control).await.unwrap_err();
+        assert_eq!(failure.category, FailureCategory::InsufficientDiskSpace);
+    }
+
+    #[test]
+    fn profile_concurrency_is_bounded() {
+        assert_eq!(ScanProfile::Discovery.maximum_concurrency(), 4);
+        assert_eq!(ScanProfile::Standard.maximum_concurrency(), 2);
+        assert_eq!(ScanProfile::DeepTcp.maximum_concurrency(), 1);
+        assert_eq!(ScanProfile::CiscoManagement.maximum_concurrency(), 1);
+    }
+
+    #[test]
+    fn completed_checkpoint_is_never_restarted() {
+        let task = ScanTask {
+            id: "task-complete".into(),
+            work_unit: "127.0.0.1/32".into(),
+            stage: JobState::ScanningPorts,
+            state: TaskState::Completed,
+            retry: RetryRecord {
+                count: 0,
+                last_retry_at_unix_ms: None,
+                next_retry_at_unix_ms: None,
+                category: None,
+            },
+            worker: None,
+            nmap: None,
+            nmap_executable_path: Some("/usr/bin/nmap".into()),
+            nmap_version: Some("test".into()),
+            command_arguments: Vec::new(),
+            output_paths: None,
+            checkpoint: StageCheckpoint {
+                process_exited_successfully: true,
+                accepted_partial_result: false,
+                output_parsed_and_validated: true,
+                results_committed: true,
+                completed_at_unix_ms: Some(10),
+            },
+            error_category: None,
+            last_error: None,
+        };
+        assert_eq!(
+            recovery_action(&task).unwrap(),
+            RecoveryAction::KeepCompleted
+        );
+    }
+}

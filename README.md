@@ -19,6 +19,25 @@ NetSecOps is a Rust network operations and defensive audit suite designed for en
 
 The project demonstrates systems programming, asynchronous service design, operational tooling, and security-conscious workflow design. The README identifies placeholder integrations explicitly. The application organizes audit evidence; it does not certify compliance. Only assess systems and networks for which you have explicit authorization.
 
+## Offline durable-job demonstration
+
+Use a new SQLite database path in an existing temporary directory:
+
+```sh
+mkdir -p /tmp/netsecops-replay
+cargo run --locked --example job_replay -- /tmp/netsecops-replay/new-demo.sqlite
+```
+
+The example prints synthetic JSON from the actual job model and SQLite storage. It
+records transitions, closes and reopens the database, explicitly exercises interruption
+and recovery transitions, and commits a completed checkpoint twice to demonstrate
+result deduplication. It rejects an existing database path. It launches no worker,
+performs no scan, and does not run the daemon recovery scheduler.
+
+Worker cancellation and timeout tests use synthetic shell processes only. A closed
+cancellation channel or a `false` notification must leave the timeout active; an
+already cancelled worker must not create output or launch a process.
+
 ## Quick installation on Kali
 
 The recommended deployment is the single Debian package. Do not copy the repository or Rust `target/` directory; `target/` contains thousands of compiler cache files that are unnecessary on endpoints.

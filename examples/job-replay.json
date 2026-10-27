@@ -1,0 +1,41 @@
+{
+  "events": [
+    {
+      "event": "transition",
+      "state": "validating_scope"
+    },
+    {
+      "event": "transition",
+      "state": "queued"
+    },
+    {
+      "event": "transition",
+      "state": "scanning_ports"
+    },
+    {
+      "event": "database_reopened",
+      "incomplete_jobs": 1,
+      "state": "scanning_ports"
+    },
+    {
+      "event": "explicit_recovery_transitions",
+      "note": "Uses model transitions; does not start the daemon recovery scheduler",
+      "state": "scanning_ports"
+    },
+    {
+      "duplicate_commit": false,
+      "event": "durable_checkpoint",
+      "first_commit": true,
+      "result_count": 1
+    },
+    {
+      "event": "completed",
+      "state": "completed"
+    }
+  ],
+  "mode": "actual Rust model and SQLite persistence replay",
+  "network_access": false,
+  "schema_version": 1,
+  "synthetic": true,
+  "worker_execution": false
+}

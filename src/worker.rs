@@ -148,6 +148,19 @@ impl WorkerControl {
         let (sender, cancellation) = watch::channel(false);
         (sender, Self { cancellation })
     }
+
+    async fn cancelled(&mut self) {
+        loop {
+            if *self.cancellation.borrow_and_update() {
+                return;
+            }
+            if self.cancellation.changed().await.is_err() {
+                // The daemon can detach its controller without cancelling execution.
+                // Keep the caller's process/deadline select alive after channel closure.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +205,14 @@ pub async fn execute(
     spec: &WorkerSpec,
     mut control: WorkerControl,
 ) -> Result<WorkerOutcome, WorkerFailure> {
+    if *control.cancellation.borrow() {
+        return Err(failure(
+            FailureCategory::UserCancelled,
+            "worker cancellation was requested before launch".into(),
+            None,
+            None,
+        ));
+    }
     validate_identifier(&spec.job_id)?;
     validate_identifier(&spec.task_id)?;
     crate::scope::normalize_scope(&spec.target).map_err(|error| {
@@ -305,23 +326,15 @@ pub async fn execute(
                 Some(paths),
             ));
         }
-        changed = control.cancellation.changed() => {
-            if changed.is_ok() && *control.cancellation.borrow() {
-                terminate_process_group(&mut child, pid, spec.cancellation_grace).await;
-                append_structured_event(&paths, spec, "info", Some(FailureCategory::UserCancelled), "worker cancelled").await;
-                return Err(failure(
-                    FailureCategory::UserCancelled,
-                    "worker cancellation was requested".into(),
-                    Some(identity),
-                    Some(paths),
-                ));
-            }
-            child.wait().await.map_err(|error| failure(
-                FailureCategory::ProcessUnexpectedlyExited,
-                format!("wait for Nmap failed: {error}"),
-                Some(identity.clone()),
-                Some(paths.clone()),
-            ))?
+        _ = control.cancelled() => {
+            terminate_process_group(&mut child, pid, spec.cancellation_grace).await;
+            append_structured_event(&paths, spec, "info", Some(FailureCategory::UserCancelled), "worker cancelled").await;
+            return Err(failure(
+                FailureCategory::UserCancelled,
+                "worker cancellation was requested".into(),
+                Some(identity),
+                Some(paths),
+            ));
         }
     };
 
@@ -772,6 +785,65 @@ mod tests {
         let corrupt = directory.path().join("corrupt.xml");
         tokio::fs::write(&corrupt, b"<not-nmap/>").await.unwrap();
         assert!(parse_nmap_xml(&corrupt).await.is_err());
+    }
+
+    fn cancellation_test_spec(directory: &Path, executable: PathBuf) -> WorkerSpec {
+        WorkerSpec {
+            job_id: "job-cancel".into(),
+            task_id: "task-cancel".into(),
+            target: "127.0.0.1/32".into(),
+            profile: ScanProfile::Discovery,
+            timing: ScanTiming::T4,
+            nmap_executable: executable,
+            output_directory: directory.join("output"),
+            timeout: Duration::from_millis(30),
+            cancellation_grace: Duration::from_millis(20),
+            minimum_free_disk_mb: 0,
+            terminal: None,
+            process_sender: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_launch_has_no_process_or_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let spec = cancellation_test_spec(directory.path(), directory.path().join("missing"));
+        let (sender, control) = WorkerControl::channel();
+        sender.send(true).unwrap();
+        let failure = execute(&spec, control).await.unwrap_err();
+        assert_eq!(failure.category, FailureCategory::UserCancelled);
+        assert!(failure.process.is_none());
+        assert!(!spec.output_directory.exists());
+    }
+
+    #[tokio::test]
+    async fn closed_cancellation_channel_does_not_disable_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("synthetic-worker");
+        tokio::fs::write(&executable, b"#!/bin/sh\nsleep 0.3\n")
+            .await
+            .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spec = cancellation_test_spec(directory.path(), executable);
+        let (sender, control) = WorkerControl::channel();
+        drop(sender);
+        let failure = execute(&spec, control).await.unwrap_err();
+        assert_eq!(failure.category, FailureCategory::NmapTimeout);
+        assert!(!verify_process_identity(failure.process.as_ref().unwrap()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn false_notification_does_not_disable_later_cancellation() {
+        let (sender, mut control) = WorkerControl::channel();
+        sender.send(false).unwrap();
+        let waiting = tokio::spawn(async move { control.cancelled().await });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        sender.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

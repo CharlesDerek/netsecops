@@ -32,6 +32,8 @@ use crate::terminal::TerminalHub;
 
 const OUTPUT_TAIL_LINES: usize = 1_000;
 const MAX_OUTPUT_LINE_BYTES: usize = 16 * 1024;
+const MAX_OUTPUT_LOG_BYTES: u64 = 16 * 1024 * 1024;
+const LOG_LIMIT_MARKER: &str = "\n[worker] output log byte limit reached; further output omitted\n";
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_NMAP_XML_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_NMAP_XML_DEPTH: usize = 128;
@@ -694,10 +696,7 @@ where
     OutputCollector(tokio::spawn(async move {
         let mut tail = VecDeque::with_capacity(OUTPUT_TAIL_LINES);
         let mut reader = BufReader::new(stream);
-        let mut log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
+        let mut log = BoundedOutputLog::open(&log_path, MAX_OUTPUT_LOG_BYTES)
             .await
             .ok();
         while let Ok(Some(line)) = read_bounded_output_line(&mut reader).await {
@@ -706,7 +705,7 @@ where
                 let _ = terminal.try_publish(rendered.clone());
             }
             if let Some(log) = &mut log {
-                let _ = log.write_all(format!("{rendered}\n").as_bytes()).await;
+                let _ = log.append(&format!("{rendered}\n")).await;
             }
             if tail.len() == OUTPUT_TAIL_LINES {
                 tail.pop_front();
@@ -715,6 +714,48 @@ where
         }
         tail.into()
     }))
+}
+
+// Keep diagnostic streams from exhausting disk across noisy runs/retries.
+// Separate XML/normal scan artifacts are not truncated by this log budget.
+struct BoundedOutputLog {
+    file: File,
+    remaining: u64,
+}
+impl BoundedOutputLog {
+    async fn open(path: &Path, limit: u64) -> std::io::Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await?;
+        let remaining = limit.saturating_sub(file.metadata().await?.len());
+        Ok(Self { file, remaining })
+    }
+
+    async fn append(&mut self, line: &str) -> std::io::Result<()> {
+        if self.remaining == 0 {
+            return Ok(());
+        }
+        let marker = LOG_LIMIT_MARKER.as_bytes();
+        if line.len() as u64 + marker.len() as u64 <= self.remaining {
+            // Charge before the write: partial I/O failures cannot renew budget.
+            self.remaining -= line.len() as u64;
+            self.file.write_all(line.as_bytes()).await?;
+        } else {
+            let budget = self.remaining;
+            self.remaining = 0;
+            if budget >= marker.len() as u64 {
+                let mut end = (budget - marker.len() as u64).min(line.len() as u64) as usize;
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.file.write_all(&line.as_bytes()[..end]).await?;
+                self.file.write_all(marker).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 // JoinHandle alone detaches on drop. Keep reader ownership tied to execution,
@@ -1025,6 +1066,73 @@ mod tests {
         assert!(parse_nmap_document(xml.as_bytes())
             .unwrap_err()
             .contains("attribute budget"));
+    }
+
+    #[tokio::test]
+    async fn diagnostic_disk_limit_does_not_stop_recent_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("out.log");
+        let cap = 16 * 1024 * 1024;
+        File::create(&path)
+            .await
+            .unwrap()
+            .set_len(cap - 128)
+            .await
+            .unwrap();
+        let source = "diagnostic line\n".repeat(100);
+        let stdout = consume_output(
+            std::io::Cursor::new(source.into_bytes()),
+            path.clone(),
+            "stdout",
+            None,
+        );
+        let stderr = consume_output(
+            tokio::io::empty(),
+            directory.path().join("err.log"),
+            "stderr",
+            None,
+        );
+        let output = join_output(stdout, stderr, Duration::from_secs(2)).await;
+        assert_eq!(
+            output.len(),
+            100,
+            "disk cap must not suppress recent diagnostics"
+        );
+        assert!(tokio::fs::metadata(&path).await.unwrap().len() <= cap);
+    }
+
+    #[tokio::test]
+    async fn diagnostic_log_budget_survives_reopen_and_marks_truncation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bounded.log");
+        let mut log = BoundedOutputLog::open(&path, 256).await.unwrap();
+        log.append("first diagnostic\n").await.unwrap();
+        log.append(&"é".repeat(1024)).await.unwrap();
+        log.append("not written\n").await.unwrap();
+        drop(log);
+        let original = tokio::fs::read(&path).await.unwrap();
+        assert!(original.len() <= 256);
+        let text = std::str::from_utf8(&original).unwrap();
+        assert!(text.starts_with("first diagnostic\n"));
+        assert!(text.ends_with(LOG_LIMIT_MARKER));
+        let mut reopened = BoundedOutputLog::open(&path, 256).await.unwrap();
+        reopened.append(&"more".repeat(1024)).await.unwrap();
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn preexisting_oversized_log_is_preserved_without_further_growth() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("old.log");
+        tokio::fs::write(&path, b"preexisting evidence")
+            .await
+            .unwrap();
+        let mut log = BoundedOutputLog::open(&path, 4).await.unwrap();
+        log.append("more output").await.unwrap();
+        assert_eq!(
+            tokio::fs::read(&path).await.unwrap(),
+            b"preexisting evidence"
+        );
     }
 
     #[tokio::test]

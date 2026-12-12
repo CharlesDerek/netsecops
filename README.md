@@ -825,3 +825,9 @@ cancellation or early failure. After process exit, both output pipes drain
 concurrently for at most one second (or the remaining execution deadline), so an
 inherited open pipe cannot strand completion or hide already-finished diagnostics.
 The separate Nmap XML and normal result artifacts remain the checkpoint evidence.
+
+Each worker stdout/stderr diagnostic log now has a 16 MiB append budget across
+retries. Once reached, a truncation marker is written and later diagnostic lines
+continue to the live terminal/recent-output buffer without growing that file.
+Existing oversized logs are preserved but no longer appended. XML and normal
+scan result artifacts are unaffected by the diagnostic-log cap.

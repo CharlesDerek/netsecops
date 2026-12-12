@@ -790,3 +790,24 @@ interrupt the active worker, and prevent launches or retries while waiting for
 the network. Accepted daemon shutdown fences new work and interrupts backoff
 without restarting the scheduler; interrupted jobs remain recoverable. Shutdown
 still completes if the requesting client disconnects before receiving its reply.
+
+### Control connection lifecycle
+
+The local daemon admits at most 64 concurrent control connections (including
+attached terminals); excess connections close immediately so clients can retry.
+A request must finish within 15 seconds, and each response write has a 15-second
+budget. IPC frames require a newline and allow up to 1 MiB of JSON, excluding
+that delimiter. Completed connection tasks are reaped continuously, and a broken
+client cannot fail daemon cleanup. Shutdown gives outstanding clients one second
+to drain, then closes idle connections and terminal viewers. Ctrl-C uses the same
+worker interruption fence as a forced stop; persisted work remains recoverable.
+
+Power and suspend audit events use independent random identities, so rapid
+pause/resume operations in the same clock millisecond cannot collide and turn
+successful state changes into storage errors.
+
+An OS ownership lock beside the state database prevents two daemons (even with
+different control socket paths) from recovering or launching the same persisted
+work. The lock releases when the process exits; its small file intentionally
+remains and must not be deleted while a daemon is running. Socket binding also
+precedes recovery, so losing a socket bind race cannot start a worker.

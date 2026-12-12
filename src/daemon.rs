@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr},
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -37,6 +37,10 @@ use crate::{
     worker::{ScanProfile, ScanTiming, WorkerControl, WorkerSpec},
 };
 
+const MAX_CONTROL_CONNECTIONS: usize = 64;
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const CONNECTION_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
@@ -49,6 +53,8 @@ pub struct DaemonConfig {
 
 #[derive(Clone)]
 struct WorkerRuntime {
+    // Detached supervisors retain ownership until their final database access.
+    _ownership: Arc<nix::fcntl::Flock<std::fs::File>>,
     store: Arc<Mutex<StateStore>>,
     terminals: TerminalRegistry,
     inhibitor: Arc<Mutex<SleepInhibitor>>,
@@ -76,6 +82,7 @@ struct ConnectionContext {
 pub async fn run(config: DaemonConfig) -> Result<()> {
     prepare_parent(&config.socket_path)?;
     prepare_parent(&config.database_path)?;
+    let ownership = Arc::new(acquire_daemon_ownership(&config.database_path)?);
     remove_stale_socket(&config.socket_path).await?;
 
     let store = StateStore::open(&config.database_path)
@@ -91,6 +98,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         .join("terminal");
     let terminals = TerminalRegistry::new(terminal_root, TerminalConfig::default());
     let runtime = WorkerRuntime {
+        _ownership: ownership,
         store: Arc::clone(&store),
         terminals: terminals.clone(),
         inhibitor: Arc::clone(&inhibitor),
@@ -118,23 +126,29 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
             .collect(),
         ),
     };
-    recover_incomplete_jobs(&runtime).await?;
     let listener = UnixListener::bind(&config.socket_path)
         .with_context(|| format!("bind control socket {}", config.socket_path.display()))?;
     std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o660))?;
     let socket_metadata = std::fs::metadata(&config.socket_path)?;
     let socket_owner_uid = socket_metadata.uid();
     let socket_group_gid = socket_metadata.gid();
+    recover_incomplete_jobs(&runtime).await?;
     log_daemon("info", "daemon_started", None, None);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
     let (monitor_stop_tx, monitor_stop_rx) = watch::channel(false);
     let mut connections = JoinSet::new();
-    connections.spawn(environment_monitor(runtime.clone(), monitor_stop_rx));
+    let monitor = tokio::spawn(environment_monitor(runtime.clone(), monitor_stop_rx));
+    let connection_slots = Arc::new(Semaphore::new(MAX_CONTROL_CONNECTIONS));
 
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted.context("accept daemon control connection")?;
+                // Do not queue tasks or descriptors behind saturated clients.
+                let Ok(slot) = connection_slots.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let store = Arc::clone(&store);
                 let terminals = terminals.clone();
                 let inhibitor = Arc::clone(&inhibitor);
@@ -149,7 +163,13 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
                         runtime,
                         shutdown_tx,
                 };
-                connections.spawn(async move { handle_connection(stream, context).await });
+                connections.spawn(async move {
+                    let _slot = slot;
+                    handle_connection(stream, context).await
+                });
+            }
+            completed = connections.join_next(), if !connections.is_empty() => {
+                if let Some(result) = completed { report_connection_result(result); }
             }
             _ = shutdown_rx.recv() => break,
             signal = tokio::signal::ctrl_c() => {
@@ -160,16 +180,61 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     }
 
     drop(listener);
+    // Ctrl-C uses the same worker fence and interruption path as explicit stop.
+    if !runtime.stopping.load(Ordering::SeqCst) {
+        let _ = dispatch(
+            DaemonCommand::Shutdown { force: true },
+            socket_owner_uid,
+            &store,
+            &inhibitor,
+            &runtime,
+        )
+        .await;
+    }
     let _ = monitor_stop_tx.send(true);
-    while let Some(result) = connections.join_next().await {
-        result.context("daemon connection task panicked")??;
+    let monitor_result = monitor.await;
+    // Attached terminals may legitimately stay open forever. Give in-flight
+    // replies a short drain window, then release their sockets and attachments.
+    let drain = async {
+        while let Some(result) = connections.join_next().await {
+            report_connection_result(result);
+        }
+    };
+    if tokio::time::timeout(CONNECTION_DRAIN_TIMEOUT, drain)
+        .await
+        .is_err()
+    {
+        connections.abort_all();
+        while let Some(result) = connections.join_next().await {
+            report_connection_result(result);
+        }
     }
     if config.socket_path.exists() {
         std::fs::remove_file(&config.socket_path)
             .with_context(|| format!("remove control socket {}", config.socket_path.display()))?;
     }
     log_daemon("info", "daemon_stopped", None, None);
+    monitor_result.context("environment monitor panicked")??;
     Ok(())
+}
+
+fn report_connection_result(result: Result<Result<()>, tokio::task::JoinError>) {
+    match result {
+        Ok(Ok(())) => {}
+        Err(error) if error.is_cancelled() => {}
+        Ok(Err(error)) => log_daemon(
+            "warn",
+            "control_connection_failed",
+            None,
+            Some(&error.to_string()),
+        ),
+        Err(error) => log_daemon(
+            "warn",
+            "control_connection_panicked",
+            None,
+            Some(&error.to_string()),
+        ),
+    }
 }
 
 async fn recover_incomplete_jobs(runtime: &WorkerRuntime) -> Result<()> {
@@ -226,7 +291,7 @@ async fn environment_monitor(
                 if let Some(duration) = detector.sample() {
                     let now = now_unix_ms();
                     runtime.store.lock().await.record_audit_event(&AuditEvent {
-                        id: format!("suspend-{now}"),
+                        id: generate_audit_id("suspend", now),
                         job_id: None,
                         actor_uid: None,
                         action: "system_suspend_resume".into(),
@@ -357,7 +422,10 @@ async fn handle_connection(stream: UnixStream, context: ConnectionContext) -> Re
         return Ok(());
     }
 
-    let request = match read_message::<Request>(&mut reader).await {
+    let incoming = tokio::time::timeout(REQUEST_READ_TIMEOUT, read_message::<Request>(&mut reader))
+        .await
+        .context("control request read deadline exceeded")?;
+    let request = match incoming {
         Ok(request) => request,
         Err(error) => {
             write_message(
@@ -1296,7 +1364,7 @@ async fn apply_inhibitor(
     };
     store.save_job(&job)?;
     store.record_audit_event(&AuditEvent {
-        id: format!("power-{}-{}", job.id, now_unix_ms()),
+        id: generate_audit_id("power", now_unix_ms()),
         job_id: Some(job.id.clone()),
         actor_uid: Some(actor_uid),
         action: "sleep_inhibitor".into(),
@@ -1437,6 +1505,12 @@ fn summarize_progress(job: &ScanJob) -> JobProgress {
     }
 }
 
+fn generate_audit_id(kind: &str, now: i64) -> String {
+    let mut random = [0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut random);
+    format!("{kind}-{now}-{}", hex::encode(random))
+}
+
 fn generate_job_id(now: i64) -> String {
     let mut random = [0_u8; 8];
     rand::thread_rng().fill_bytes(&mut random);
@@ -1462,6 +1536,38 @@ fn prepare_parent(path: &Path) -> Result<()> {
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+// Hold an OS lock for the entire daemon lifetime, before recovery can touch
+// persisted workers. Keep the lock file: unlinking it permits split ownership.
+fn acquire_daemon_ownership(database: &Path) -> Result<nix::fcntl::Flock<std::fs::File>> {
+    let canonical = if database.exists() {
+        std::fs::canonicalize(database)?
+    } else {
+        std::fs::canonicalize(database.parent().unwrap_or(Path::new(".")))?.join(
+            database
+                .file_name()
+                .context("database path has no filename")?,
+        )
+    };
+    let mut name = canonical.into_os_string();
+    name.push(".daemon-lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(PathBuf::from(name))
+        .context("open daemon ownership lock")?;
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).map_err(
+        |(_, error)| {
+            anyhow::anyhow!(
+                "state database already owned by another daemon, or cannot lock: {error}"
+            )
+        },
+    )
 }
 
 async fn remove_stale_socket(path: &Path) -> Result<()> {
@@ -1536,6 +1642,199 @@ mod tests {
         assert!(proc_status_has_identity(status, 1000, 157));
         assert!(!proc_status_has_identity(status, 1001, 157));
         assert!(!proc_status_has_identity(status, 1000, 999));
+    }
+
+    #[tokio::test]
+    async fn surviving_worker_runtime_retains_database_ownership() {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, _, _) = resume_fixture(directory.path()).await;
+        let worker_runtime = runtime.clone();
+        drop(runtime);
+        assert!(acquire_daemon_ownership(&directory.path().join("resume.db")).is_err());
+        drop(worker_runtime);
+        assert!(acquire_daemon_ownership(&directory.path().join("resume.db")).is_ok());
+    }
+
+    #[test]
+    fn daemon_ownership_releases_on_drop_without_removing_lock_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.sqlite3");
+        let owner = acquire_daemon_ownership(&database).unwrap();
+        assert!(acquire_daemon_ownership(&database).is_err());
+        drop(owner);
+        assert!(directory.path().join("state.sqlite3.daemon-lock").exists());
+        let replacement = acquire_daemon_ownership(&database).unwrap();
+        assert!(acquire_daemon_ownership(&database).is_err());
+        drop(replacement);
+    }
+
+    #[test]
+    fn same_millisecond_audit_events_retain_distinct_identities() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(directory.path().join("audit.sqlite3")).unwrap();
+        let mut identities = HashSet::new();
+        for _ in 0..100 {
+            let id = generate_audit_id("power", 12345);
+            assert!(identities.insert(id.clone()));
+            store
+                .record_audit_event(&AuditEvent {
+                    id,
+                    job_id: None,
+                    actor_uid: None,
+                    action: "sleep_inhibitor".into(),
+                    recorded_at_unix_ms: 12345,
+                    detail: serde_json::json!({"state":"released"}),
+                })
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_rejects_excess_connections_and_recovers_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = DaemonConfig {
+            socket_path: directory.path().join("control.sock"),
+            database_path: directory.path().join("state.sqlite3"),
+            prevent_sleep_during_scan: false,
+            output_directory: directory.path().join("results"),
+            nmap_executable: PathBuf::from("/not-used"),
+            export_directory: directory.path().join("exports"),
+        };
+        let task_config = config.clone();
+        let daemon = tokio::spawn(async move { run(task_config).await });
+        for _ in 0..100 {
+            if config.socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut clients = Vec::new();
+        for _ in 0..MAX_CONTROL_CONNECTIONS {
+            clients.push(UnixStream::connect(&config.socket_path).await.unwrap());
+        }
+        let mut excess = UnixStream::connect(&config.socket_path).await.unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::io::AsyncReadExt::read(&mut excess, &mut byte)
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            0
+        );
+        drop(clients);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(response) =
+                    send_request(&config.socket_path, &Request::new(DaemonCommand::Ping)).await
+                {
+                    break response;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(response, Response::Pong { .. }));
+        let mut competitor = config.clone();
+        competitor.socket_path = directory.path().join("second.sock");
+        let failure =
+            tokio::time::timeout(std::time::Duration::from_secs(2), run(competitor.clone()))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert!(failure.to_string().contains("already owned"));
+        assert!(!competitor.socket_path.exists());
+        send_request(
+            &config.socket_path,
+            &Request::new(DaemonCommand::Shutdown { force: false }),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), daemon)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!config.socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn daemon_shutdown_closes_idle_and_attached_clients() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = DaemonConfig {
+            socket_path: directory.path().join("control.sock"),
+            database_path: directory.path().join("state.sqlite3"),
+            prevent_sleep_during_scan: false,
+            output_directory: directory.path().join("results"),
+            nmap_executable: PathBuf::from("/not-used"),
+            export_directory: directory.path().join("exports"),
+        };
+        let task_config = config.clone();
+        let mut daemon = tokio::spawn(async move { run(task_config).await });
+        for _ in 0..100 {
+            if config.socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let idle = UnixStream::connect(&config.socket_path).await.unwrap();
+        let response = send_request(
+            &config.socket_path,
+            &Request::new(DaemonCommand::CreateJob {
+                job: CreateJob {
+                    name: "shutdown".into(),
+                    authorized_scopes: vec!["127.0.0.1/32".into()],
+                    allow_remote: false,
+                    profile: "standard".into(),
+                    timing: "T3".into(),
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        let Response::Job { job } = response else {
+            panic!("expected job")
+        };
+        let (attachment, response) = open_stream(
+            &config.socket_path,
+            &Request::new(DaemonCommand::AttachTerminal {
+                job_id: job.id.clone(),
+                session_id: "shutdown-test".into(),
+                replay_lines: 10,
+                interactive: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response, Response::TerminalAttached { .. }));
+        // A prior broken client must not poison successful shutdown or socket cleanup.
+        let mut broken = UnixStream::connect(&config.socket_path).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut broken, b"invalid\n")
+            .await
+            .unwrap();
+        drop(broken);
+        assert!(matches!(
+            send_request(
+                &config.socket_path,
+                &Request::new(DaemonCommand::Shutdown { force: true })
+            )
+            .await
+            .unwrap(),
+            Response::Ok
+        ));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), &mut daemon).await;
+        if result.is_err() {
+            daemon.abort();
+        }
+        result
+            .expect("idle clients must not hold shutdown open")
+            .unwrap()
+            .unwrap();
+        assert!(!config.socket_path.exists());
+        drop((idle, attachment));
     }
 
     #[tokio::test]
@@ -1815,6 +2114,9 @@ echo '<nmaprun><runstats><finished exit="success"/><hosts up="1" down="0" total=
         store.save_job(&job).unwrap();
         let store = Arc::new(Mutex::new(store));
         let runtime = WorkerRuntime {
+            _ownership: Arc::new(
+                acquire_daemon_ownership(&directory.path().join("state.db")).unwrap(),
+            ),
             store: store.clone(),
             terminals: TerminalRegistry::new(
                 directory.path().join("terminal"),
@@ -1939,6 +2241,7 @@ echo '<nmaprun><runstats><finished exit="success"/><hosts up="1" down="0" total=
         job.normalized_authorized_scopes = job.original_authorized_scopes.clone();
         store.save_job(&job).unwrap();
         let runtime = WorkerRuntime {
+            _ownership: Arc::new(acquire_daemon_ownership(&directory.join("resume.db")).unwrap()),
             store: Arc::new(Mutex::new(store)),
             terminals: TerminalRegistry::new(directory.join("terminal"), TerminalConfig::default()),
             inhibitor: Arc::new(Mutex::new(SleepInhibitor::new(false))),

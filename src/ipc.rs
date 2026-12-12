@@ -156,6 +156,7 @@ pub enum IpcError {
     Json(serde_json::Error),
     MessageTooLarge,
     ConnectionClosed,
+    TruncatedMessage,
 }
 
 impl fmt::Display for IpcError {
@@ -167,6 +168,9 @@ impl fmt::Display for IpcError {
                 write!(formatter, "IPC message exceeds {MAX_MESSAGE_BYTES} bytes")
             }
             Self::ConnectionClosed => write!(formatter, "daemon closed the IPC connection"),
+            Self::TruncatedMessage => {
+                write!(formatter, "IPC connection ended before the frame delimiter")
+            }
         }
     }
 }
@@ -219,9 +223,15 @@ pub async fn write_message<T: Serialize>(
     if encoded.len() > MAX_MESSAGE_BYTES {
         return Err(IpcError::MessageTooLarge);
     }
-    stream.write_all(&encoded).await?;
-    stream.write_all(b"\n").await?;
-    stream.flush().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        stream.write_all(&encoded).await?;
+        stream.write_all(b"\n").await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC write deadline exceeded")
+    })??;
     Ok(())
 }
 
@@ -236,12 +246,16 @@ pub async fn read_message<T: for<'de> Deserialize<'de>>(
     if bytes == 0 {
         return Err(IpcError::ConnectionClosed);
     }
-    if encoded.len() > MAX_MESSAGE_BYTES {
-        return Err(IpcError::MessageTooLarge);
+    // The limit describes JSON payload bytes, excluding the frame delimiter,
+    // exactly as write_message does. An EOF is not an implicit delimiter.
+    if encoded.last() != Some(&b'\n') {
+        return Err(if encoded.len() > MAX_MESSAGE_BYTES {
+            IpcError::MessageTooLarge
+        } else {
+            IpcError::TruncatedMessage
+        });
     }
-    if encoded.last() == Some(&b'\n') {
-        encoded.pop();
-    }
+    encoded.pop();
     Ok(serde_json::from_slice(&encoded)?)
 }
 
@@ -255,6 +269,52 @@ pub fn resumable_state(job: &ScanJob) -> Option<JobState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn maximum_payload_round_trips_without_consuming_the_next_frame() {
+        let payload = "x".repeat(MAX_MESSAGE_BYTES - 2);
+        let expected = payload.clone();
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move {
+            write_message(&mut writer, &payload).await.unwrap();
+            write_message(&mut writer, &"next").await.unwrap();
+        });
+        let mut reader = BufReader::new(reader);
+        assert_eq!(read_message::<String>(&mut reader).await.unwrap(), expected);
+        assert_eq!(read_message::<String>(&mut reader).await.unwrap(), "next");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn complete_json_without_newline_is_not_a_complete_request() {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        writer
+            .write_all(br#"{"protocol_version":1,"command":"ping"}"#)
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+        assert!(matches!(
+            read_message::<Request>(&mut BufReader::new(reader)).await,
+            Err(IpcError::TruncatedMessage)
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_is_rejected_by_both_encoder_and_decoder() {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        assert!(matches!(
+            write_message(&mut writer, &"x".repeat(MAX_MESSAGE_BYTES)).await,
+            Err(IpcError::MessageTooLarge)
+        ));
+        let task = tokio::spawn(async move {
+            let _ = writer.write_all(&vec![b'x'; MAX_MESSAGE_BYTES + 1]).await;
+        });
+        assert!(matches!(
+            read_message::<String>(&mut BufReader::new(reader)).await,
+            Err(IpcError::MessageTooLarge)
+        ));
+        task.await.unwrap();
+    }
 
     #[test]
     fn protocol_is_tagged_and_versioned() {

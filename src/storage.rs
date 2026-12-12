@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::job::{JobState, ProcessIdentity, ScanJob, ScanTask, TaskState, STATE_SCHEMA_VERSION};
@@ -21,6 +21,8 @@ pub enum StorageError {
     MissingJob(String),
     MissingTask(String),
     IncompleteCheckpoint(String),
+    TaskOwnership { task_id: String, job_id: String },
+    ConflictingCheckpoint(String),
 }
 
 impl fmt::Display for StorageError {
@@ -34,6 +36,12 @@ impl fmt::Display for StorageError {
             ),
             Self::MissingJob(id) => write!(formatter, "job {id} does not exist"),
             Self::MissingTask(id) => write!(formatter, "task {id} does not exist"),
+            Self::TaskOwnership { task_id, job_id } => {
+                write!(formatter, "task {task_id} does not belong to job {job_id}")
+            }
+            Self::ConflictingCheckpoint(id) => {
+                write!(formatter, "task {id} conflicts with its durable checkpoint")
+            }
             Self::IncompleteCheckpoint(id) => {
                 write!(formatter, "task {id} does not have a complete checkpoint")
             }
@@ -134,17 +142,44 @@ impl StateStore {
     }
 
     fn configure_and_migrate(&mut self) -> StorageResult<()> {
-        self.connection.pragma_update(None, "foreign_keys", "ON")?;
+        // Switching a fresh file to WAL can return SQLITE_BUSY without invoking
+        // SQLite's busy handler. Retry initialization as a unit; migrations are
+        // transactional, and only transient lock errors are retried.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         self.connection
-            .pragma_update(None, "busy_timeout", 5_000_i64)?;
+            .busy_timeout(std::time::Duration::from_millis(100))?;
+        let result = loop {
+            match self.try_configure_and_migrate() {
+                Err(StorageError::Sqlite(error))
+                    if matches!(
+                        error.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => break result,
+            }
+        };
+        self.connection
+            .busy_timeout(std::time::Duration::from_secs(5))?;
+        result
+    }
+
+    fn try_configure_and_migrate(&mut self) -> StorageResult<()> {
+        self.connection.pragma_update(None, "foreign_keys", "ON")?;
         if self.path.is_some() {
             self.connection.pragma_update(None, "journal_mode", "WAL")?;
             self.connection.pragma_update(None, "synchronous", "FULL")?;
         }
 
-        let current: i64 = self
+        let transaction = self
             .connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: i64 =
+            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if current > DATABASE_SCHEMA_VERSION {
             return Err(StorageError::UnsupportedSchema {
                 found: current as u32,
@@ -152,11 +187,10 @@ impl StateStore {
             });
         }
         if current < 1 {
-            let transaction = self.connection.transaction()?;
             migrate_v1(&transaction)?;
             transaction.pragma_update(None, "user_version", 1_i64)?;
-            transaction.commit()?;
         }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -177,7 +211,12 @@ impl StateStore {
                 |row| row.get(0),
             )
             .optional()?;
-        json.map(|value| decode_document(&value)).transpose()
+        json.map(|value| {
+            let job = decode_document(&value)?;
+            validate_job_schema(&job)?;
+            Ok(job)
+        })
+        .transpose()
     }
 
     pub fn list_nonterminal_jobs(&self) -> StorageResult<Vec<ScanJob>> {
@@ -203,7 +242,11 @@ impl StateStore {
             .collect::<Result<Vec<_>, _>>()?;
         documents
             .iter()
-            .map(|document| decode_document(document))
+            .map(|document| {
+                let job = decode_document(document)?;
+                validate_job_schema(&job)?;
+                Ok(job)
+            })
             .collect()
     }
 
@@ -264,23 +307,55 @@ impl StateStore {
         if !task.checkpoint.is_complete() || task.state != TaskState::Completed {
             return Err(StorageError::IncompleteCheckpoint(task.id.clone()));
         }
-        if result.job_id != job.id || result.task_id != task.id || result.stage != task.stage {
+        if result.job_id != job.id
+            || result.task_id != task.id
+            || result.stage != task.stage
+            || job.tasks.get(&task.id) != Some(task)
+        {
             return Err(StorageError::IncompleteCheckpoint(task.id.clone()));
         }
 
-        let transaction = self.connection.transaction()?;
-        upsert_job(&transaction, job)?;
-        let already_complete: bool = transaction.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM tasks WHERE id = ?1 AND state = 'completed'
-            )",
-            params![task.id],
-            |row| row.get(0),
-        )?;
-        if already_complete {
-            transaction.rollback()?;
-            return Ok(false);
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((owner, document)) = existing_task(&transaction, &task.id)? {
+            if owner != job.id {
+                return Err(StorageError::TaskOwnership {
+                    task_id: task.id.clone(),
+                    job_id: job.id.clone(),
+                });
+            }
+            let previous: ScanTask = decode_document(&document)?;
+            if previous.state == TaskState::Completed {
+                let saved: Option<String> = transaction
+                    .query_row(
+                        "SELECT document FROM results WHERE task_id = ?1 AND stage = ?2",
+                        params![task.id, enum_json(task.stage)?],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(saved) = saved {
+                    let saved: StageResult = decode_document(&saved)?;
+                    // A fresh transport envelope may carry the same evidence. Its
+                    // generated ID/time do not change the checkpoint's meaning.
+                    if previous == *task
+                        && saved.job_id == result.job_id
+                        && saved.task_id == result.task_id
+                        && saved.stage == result.stage
+                        && saved.payload == result.payload
+                    {
+                        return Ok(false);
+                    }
+                    return Err(StorageError::ConflictingCheckpoint(task.id.clone()));
+                }
+                // A completed task without its result is not a durable commit.
+                // Accept repair only when the supplied checkpoint is identical.
+                if previous != *task {
+                    return Err(StorageError::ConflictingCheckpoint(task.id.clone()));
+                }
+            }
         }
+        upsert_job(&transaction, job)?;
         upsert_task(&transaction, &job.id, task)?;
         transaction.execute(
             "INSERT INTO results
@@ -300,7 +375,11 @@ impl StateStore {
     }
 
     pub fn record_attempt(&mut self, attempt: &AttemptRecord) -> StorageResult<()> {
-        self.connection.execute(
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_task_owner(&transaction, &attempt.job_id, &attempt.task_id)?;
+        transaction.execute(
             "INSERT INTO attempts
                 (id, job_id, task_id, attempt, started_at_unix_ms,
                  ended_at_unix_ms, outcome, document)
@@ -316,6 +395,7 @@ impl StateStore {
                 serde_json::to_string(attempt)?
             ],
         )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -327,7 +407,11 @@ impl StateStore {
         process: &ProcessIdentity,
         observed_at_unix_ms: i64,
     ) -> StorageResult<()> {
-        self.connection.execute(
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_task_owner(&transaction, job_id, task_id)?;
+        transaction.execute(
             "INSERT INTO processes
                 (job_id, task_id, role, pid, process_group_id, start_time_ticks,
                  executable_path, command_line_hash, worker_token,
@@ -355,6 +439,7 @@ impl StateStore {
                 observed_at_unix_ms
             ],
         )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -407,6 +492,23 @@ fn ensure_job_exists(transaction: &Transaction<'_>, job_id: &str) -> StorageResu
 }
 
 fn upsert_job(transaction: &Transaction<'_>, job: &ScanJob) -> StorageResult<()> {
+    for (id, task) in &job.tasks {
+        if id != &task.id {
+            return Err(StorageError::IncompleteCheckpoint(task.id.clone()));
+        }
+        validate_task_update(transaction, &job.id, task)?;
+    }
+    // A stale aggregate must not erase an already committed task on recovery.
+    let mut statement =
+        transaction.prepare("SELECT id FROM tasks WHERE job_id = ?1 AND state = 'completed'")?;
+    let completed = statement
+        .query_map(params![job.id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in completed {
+        if !job.tasks.contains_key(&id) {
+            return Err(StorageError::ConflictingCheckpoint(id));
+        }
+    }
     transaction.execute(
         "INSERT INTO jobs
             (id, schema_version, state, created_at_unix_ms, updated_at_unix_ms, document)
@@ -425,10 +527,62 @@ fn upsert_job(transaction: &Transaction<'_>, job: &ScanJob) -> StorageResult<()>
             serde_json::to_string(job)?
         ],
     )?;
+    for task in job.tasks.values() {
+        upsert_task(transaction, &job.id, task)?;
+    }
+    Ok(())
+}
+
+fn existing_task(
+    transaction: &Transaction<'_>,
+    task_id: &str,
+) -> StorageResult<Option<(String, String)>> {
+    Ok(transaction
+        .query_row(
+            "SELECT job_id, document FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn ensure_task_owner(
+    transaction: &Transaction<'_>,
+    job_id: &str,
+    task_id: &str,
+) -> StorageResult<()> {
+    match existing_task(transaction, task_id)? {
+        None => Err(StorageError::MissingTask(task_id.into())),
+        Some((owner, _)) if owner != job_id => Err(StorageError::TaskOwnership {
+            task_id: task_id.into(),
+            job_id: job_id.into(),
+        }),
+        Some(_) => Ok(()),
+    }
+}
+
+fn validate_task_update(
+    transaction: &Transaction<'_>,
+    job_id: &str,
+    task: &ScanTask,
+) -> StorageResult<()> {
+    if let Some((owner, document)) = existing_task(transaction, &task.id)? {
+        if owner != job_id {
+            return Err(StorageError::TaskOwnership {
+                task_id: task.id.clone(),
+                job_id: job_id.into(),
+            });
+        }
+        let previous: ScanTask = decode_document(&document)?;
+        if previous.state == TaskState::Completed && previous != *task {
+            return Err(StorageError::ConflictingCheckpoint(task.id.clone()));
+        }
+    }
     Ok(())
 }
 
 fn upsert_task(transaction: &Transaction<'_>, job_id: &str, task: &ScanTask) -> StorageResult<()> {
+    validate_task_update(transaction, job_id, task)?;
     transaction.execute(
         "INSERT INTO tasks (id, job_id, stage, state, work_unit, document)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -694,5 +848,218 @@ mod tests {
             Err(StorageError::IncompleteCheckpoint(_))
         ));
         assert_eq!(store.result_count_for_task("task-1").unwrap(), 0);
+    }
+    #[test]
+    fn conflicting_replay_preserves_the_original_evidence_and_job() {
+        let mut store = StateStore::open_in_memory().unwrap();
+        let complete = task(TaskState::Completed, true);
+        let original = job(complete.clone());
+        store
+            .commit_completed_task(&original, &complete, &result("original"))
+            .unwrap();
+        let mut conflicting = result("retry");
+        conflicting.payload = serde_json::json!({"ports": [22]});
+        let mut changed_job = original.clone();
+        changed_job.name = "must not replace durable job".into();
+        assert!(matches!(
+            store.commit_completed_task(&changed_job, &complete, &conflicting),
+            Err(StorageError::ConflictingCheckpoint(_))
+        ));
+        assert_eq!(store.load_job(&original.id).unwrap(), Some(original));
+        assert_eq!(store.result_count_for_task(&complete.id).unwrap(), 1);
+    }
+
+    #[test]
+    fn task_ids_cannot_be_reassigned_between_jobs() {
+        let mut store = StateStore::open_in_memory().unwrap();
+        let pending = task(TaskState::Pending, false);
+        let original = job(pending.clone());
+        store.save_job(&original).unwrap();
+        store.save_task(&original.id, &pending).unwrap();
+        let mut other = original.clone();
+        other.id = "job-2".into();
+        assert!(matches!(
+            store.save_job(&other),
+            Err(StorageError::TaskOwnership { .. })
+        ));
+        other.tasks.clear();
+        store.save_job(&other).unwrap();
+        assert!(matches!(
+            store.save_task(&other.id, &pending),
+            Err(StorageError::TaskOwnership { .. })
+        ));
+        let complete = task(TaskState::Completed, true);
+        other.tasks.insert(complete.id.clone(), complete.clone());
+        let mut evidence = result("wrong-owner");
+        evidence.job_id = other.id.clone();
+        assert!(matches!(
+            store.commit_completed_task(&other, &complete, &evidence),
+            Err(StorageError::TaskOwnership { .. })
+        ));
+        assert_eq!(store.load_task(&pending.id).unwrap(), Some(pending));
+        assert_eq!(store.result_count_for_task(&complete.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn completed_checkpoint_cannot_be_reopened_by_a_stale_save() {
+        let mut store = StateStore::open_in_memory().unwrap();
+        let complete = task(TaskState::Completed, true);
+        let original = job(complete.clone());
+        store
+            .commit_completed_task(&original, &complete, &result("original"))
+            .unwrap();
+        let pending = task(TaskState::Pending, false);
+        assert!(matches!(
+            store.save_task(&original.id, &pending),
+            Err(StorageError::ConflictingCheckpoint(_))
+        ));
+        assert!(matches!(
+            store.save_job(&job(pending)),
+            Err(StorageError::ConflictingCheckpoint(_))
+        ));
+        let mut missing = original.clone();
+        missing.tasks.clear();
+        assert!(matches!(
+            store.save_job(&missing),
+            Err(StorageError::ConflictingCheckpoint(_))
+        ));
+        assert_eq!(store.load_job(&original.id).unwrap(), Some(original));
+    }
+
+    #[test]
+    fn completed_task_without_result_can_be_repaired() {
+        let mut store = StateStore::open_in_memory().unwrap();
+        let complete = task(TaskState::Completed, true);
+        let original = job(complete.clone());
+        store.save_job(&original).unwrap();
+        store.save_task(&original.id, &complete).unwrap();
+        assert!(store
+            .commit_completed_task(&original, &complete, &result("repair"))
+            .unwrap());
+        assert!(!store
+            .commit_completed_task(&original, &complete, &result("retry"))
+            .unwrap());
+        assert_eq!(store.result_count_for_task(&complete.id).unwrap(), 1);
+    }
+
+    #[test]
+    fn evidence_requires_the_task_owner_not_merely_two_existing_foreign_keys() {
+        let mut store = StateStore::open_in_memory().unwrap();
+        let pending = task(TaskState::Pending, false);
+        let original = job(pending.clone());
+        store.save_job(&original).unwrap();
+        store.save_task(&original.id, &pending).unwrap();
+        let mut other = original.clone();
+        other.id = "job-2".into();
+        other.tasks.clear();
+        store.save_job(&other).unwrap();
+        let attempt = AttemptRecord {
+            id: "attempt".into(),
+            job_id: other.id.clone(),
+            task_id: pending.id.clone(),
+            attempt: 1,
+            started_at_unix_ms: 1,
+            ended_at_unix_ms: None,
+            outcome: None,
+        };
+        assert!(matches!(
+            store.record_attempt(&attempt),
+            Err(StorageError::TaskOwnership { .. })
+        ));
+        let process = ProcessIdentity {
+            pid: 1,
+            process_group_id: 1,
+            start_time_ticks: 1,
+            executable_path: "/synthetic/nmap".into(),
+            command_line_hash: "synthetic".into(),
+            worker_token: "synthetic".into(),
+        };
+        assert!(matches!(
+            store.record_process(&other.id, &pending.id, "nmap", &process, 1),
+            Err(StorageError::TaskOwnership { .. })
+        ));
+        let attempt = AttemptRecord {
+            job_id: original.id.clone(),
+            ..attempt
+        };
+        store.record_attempt(&attempt).unwrap();
+        store
+            .record_process(&original.id, &pending.id, "nmap", &process, 1)
+            .unwrap();
+    }
+
+    #[test]
+    fn job_and_checkpoint_must_describe_the_same_task() {
+        let mut store = StateStore::open_in_memory().unwrap();
+        let complete = task(TaskState::Completed, true);
+        let stale = job(task(TaskState::Pending, false));
+        assert!(matches!(
+            store.commit_completed_task(&stale, &complete, &result("result")),
+            Err(StorageError::IncompleteCheckpoint(_))
+        ));
+        assert!(store.load_job(&stale.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn future_job_documents_are_rejected_on_load_and_listing() {
+        let mut store = StateStore::open_in_memory().unwrap();
+        let mut future = job(task(TaskState::Pending, false));
+        store.save_job(&future).unwrap();
+        future.schema_version = STATE_SCHEMA_VERSION + 1;
+        store
+            .connection
+            .execute(
+                "UPDATE jobs SET document = ?1",
+                params![serde_json::to_string(&future).unwrap()],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.load_job(&future.id),
+            Err(StorageError::UnsupportedSchema { .. })
+        ));
+        assert!(matches!(
+            store.list_nonterminal_jobs(),
+            Err(StorageError::UnsupportedSchema { .. })
+        ));
+    }
+    #[test]
+    fn aggregate_save_materializes_and_fences_task_identity_atomically() {
+        let mut store = StateStore::open_in_memory().unwrap();
+        let pending = task(TaskState::Pending, false);
+        let original = job(pending.clone());
+        store.save_job(&original).unwrap();
+        assert_eq!(store.load_task(&pending.id).unwrap(), Some(pending));
+        let mut other = original.clone();
+        other.id = "job-2".into();
+        assert!(matches!(
+            store.save_job(&other),
+            Err(StorageError::TaskOwnership { .. })
+        ));
+        assert!(store.load_job(&other.id).unwrap().is_none());
+    }
+    #[test]
+    fn concurrent_initializers_share_one_migration() {
+        for _ in 0..4 {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("shared.db");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let workers = (0..8)
+                .map(|_| {
+                    let path = path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let store = StateStore::open(path).unwrap();
+                        assert_eq!(
+                            store.database_schema_version().unwrap(),
+                            DATABASE_SCHEMA_VERSION
+                        );
+                    })
+                })
+                .collect::<Vec<_>>();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        }
     }
 }

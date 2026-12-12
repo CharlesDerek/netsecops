@@ -208,21 +208,7 @@ async fn recover_incomplete_jobs(runtime: &WorkerRuntime) -> Result<()> {
                 store.save_task(&job.id, task)?;
             }
         }
-        if runtime.running.lock().await.insert(job.id.clone()) {
-            let runtime = runtime.clone();
-            let job_id = job.id.clone();
-            tokio::spawn(async move {
-                if let Err(error) = run_job(runtime.clone(), job_id.clone()).await {
-                    log_daemon(
-                        "error",
-                        "recovered_job_failed",
-                        Some(&job_id),
-                        Some(&format!("{error:#}")),
-                    );
-                }
-                runtime.running.lock().await.remove(&job_id);
-            });
-        }
+        register_job_runner(runtime, &job.id).await;
     }
     Ok(())
 }
@@ -541,28 +527,12 @@ async fn dispatch_inner(
                     job.id, job.state
                 )));
             }
-            {
-                let mut running = runtime.running.lock().await;
-                if !running.insert(job.id.clone()) {
-                    return Err(DaemonRequestError::InvalidState(format!(
-                        "job {} is already running",
-                        job.id
-                    )));
-                }
+            if !register_job_runner(runtime, &job.id).await {
+                return Err(DaemonRequestError::InvalidState(format!(
+                    "job {} is already running",
+                    job.id
+                )));
             }
-            let runtime = runtime.clone();
-            let scheduled_id = job.id.clone();
-            tokio::spawn(async move {
-                if let Err(error) = run_job(runtime.clone(), scheduled_id.clone()).await {
-                    log_daemon(
-                        "error",
-                        "background_job_failed",
-                        Some(&scheduled_id),
-                        Some(&format!("{error:#}")),
-                    );
-                }
-                runtime.running.lock().await.remove(&scheduled_id);
-            });
             Ok(Response::Job { job: Box::new(job) })
         }
         DaemonCommand::ListJobs => {
@@ -628,18 +598,27 @@ async fn dispatch_inner(
                     .map_err(|error| error.to_string())
             })
             .await?;
-            apply_inhibitor(store, inhibitor, response, true, peer_uid).await
+            // Created has never received StartJob's explicit authorization.
+            // Resuming it only restores Created; it must not launch a scanner.
+            let should_run =
+                matches!(&response, Response::Job { job } if executable_job_state(job.state));
+            let response =
+                apply_inhibitor(store, inhibitor, response, should_run, peer_uid).await?;
+            if should_run {
+                register_job_runner(runtime, &job_id).await;
+            }
+            Ok(response)
         }
         DaemonCommand::CancelJob { job_id } => {
-            if let Some(sender) = runtime.cancellations.lock().await.get(&job_id) {
-                let _ = sender.send(true);
-            }
             let response = mutate_job(store, &job_id, peer_uid, "cancel", |job| {
                 job.cancellation_requested = true;
                 job.transition(JobState::Cancelled, now_unix_ms())
                     .map_err(|error| error.to_string())
             })
             .await?;
+            if let Some(sender) = runtime.cancellations.lock().await.get(&job_id) {
+                let _ = sender.send(true);
+            }
             apply_inhibitor(store, inhibitor, response, false, peer_uid).await
         }
         DaemonCommand::RetryJob { job_id } => {
@@ -770,6 +749,120 @@ async fn stream_terminal(
     Ok(())
 }
 
+fn executable_job_state(state: JobState) -> bool {
+    matches!(
+        state,
+        JobState::ValidatingScope
+            | JobState::Queued
+            | JobState::DiscoveringSubnets
+            | JobState::DiscoveringHosts
+            | JobState::ScanningPorts
+            | JobState::DetectingServices
+            | JobState::RunningApprovedChecks
+            | JobState::ProcessingResults
+            | JobState::ExportingResults
+            | JobState::Interrupted
+            | JobState::Recovering
+            | JobState::RetryScheduled
+    )
+}
+
+async fn register_job_runner(runtime: &WorkerRuntime, job_id: &str) -> bool {
+    let mut running = runtime.running.lock().await;
+    if !running.insert(job_id.into()) {
+        return false;
+    }
+    let runtime = runtime.clone();
+    let job_id = job_id.to_owned();
+    tokio::spawn(async move { supervise_job(runtime, job_id).await });
+    true
+}
+
+async fn supervise_job(runtime: WorkerRuntime, job_id: String) {
+    loop {
+        let result = run_job(runtime.clone(), job_id.clone()).await;
+        if let Err(error) = &result {
+            log_daemon(
+                "error",
+                "background_job_failed",
+                Some(&job_id),
+                Some(&format!("{error:#}")),
+            );
+        }
+        match finish_runner_pass(&runtime, &job_id, result.is_ok()).await {
+            Ok(true) => continue,
+            Ok(false) => break,
+            Err(error) => {
+                runtime.running.lock().await.remove(&job_id);
+                log_daemon(
+                    "error",
+                    "runner_finalization_failed",
+                    Some(&job_id),
+                    Some(&format!("{error:#}")),
+                );
+                break;
+            }
+        }
+    }
+}
+
+// Registration and retirement use one lock order: running -> store. A resume
+// committed before this check keeps the existing runner alive; one committed
+// after removal registers a new runner. No await gap can strand active work.
+async fn finish_runner_pass(
+    runtime: &WorkerRuntime,
+    job_id: &str,
+    succeeded: bool,
+) -> Result<bool> {
+    let mut running = runtime.running.lock().await;
+    let store = runtime.store.lock().await;
+    let resume = succeeded
+        && store
+            .load_job(job_id)?
+            .is_some_and(|job| executable_job_state(job.state));
+    if !resume {
+        running.remove(job_id);
+    }
+    Ok(resume)
+}
+
+fn finish_job_if_ready(store: &mut StateStore, job: &mut ScanJob) -> Result<()> {
+    if !executable_job_state(job.state) {
+        return Ok(());
+    }
+    // A resume can win after the scheduler observed Paused and broke its loop.
+    // Only current durable task outcomes may authorize final job completion.
+    let all_terminal = job.tasks.values().all(|task| match task.state {
+        TaskState::Completed => task.checkpoint.is_complete(),
+        TaskState::Failed | TaskState::Cancelled => true,
+        _ => false,
+    });
+    if !all_terminal {
+        return Ok(());
+    }
+    let errors = job
+        .tasks
+        .values()
+        .any(|task| task.state != TaskState::Completed);
+    if job.state != JobState::ExportingResults {
+        let previous = job.state;
+        job.transition(JobState::ProcessingResults, now_unix_ms())?;
+        store.record_transition(job, previous, None, Some("all bounded tasks processed"))?;
+    }
+    let previous = job.state;
+    job.transition(
+        if errors {
+            JobState::CompletedWithErrors
+        } else {
+            JobState::Completed
+        },
+        now_unix_ms(),
+    )?;
+    job.sleep_inhibitor_active = false;
+    store.record_transition(job, previous, None, Some("job scheduler finished"))?;
+    Ok(())
+}
+
 async fn run_job(runtime: WorkerRuntime, job_id: String) -> Result<()> {
     let terminal = runtime.terminals.get_or_open(&job_id).await?;
     let _ = terminal.try_publish(format!("[job {job_id}] daemon scheduler started"));
@@ -790,7 +883,6 @@ async fn run_job(runtime: WorkerRuntime, job_id: String) -> Result<()> {
             .with_context(|| format!("job {job_id} disappeared"))?;
         job.tasks.keys().cloned().collect::<Vec<_>>()
     };
-    let mut errors = false;
     for task_id in task_ids {
         let state = runtime
             .store
@@ -801,9 +893,7 @@ async fn run_job(runtime: WorkerRuntime, job_id: String) -> Result<()> {
         if matches!(state, Some(JobState::Paused | JobState::Cancelled)) {
             break;
         }
-        if !run_task(&runtime, &job_id, &task_id, &terminal).await? {
-            errors = true;
-        }
+        run_task(&runtime, &job_id, &task_id, &terminal).await?;
     }
 
     runtime.cancellations.lock().await.remove(&job_id);
@@ -811,22 +901,7 @@ async fn run_job(runtime: WorkerRuntime, job_id: String) -> Result<()> {
     let Some(mut job) = store.load_job(&job_id)? else {
         return Ok(());
     };
-    if !matches!(job.state, JobState::Paused | JobState::Cancelled) {
-        let previous = job.state;
-        job.transition(JobState::ProcessingResults, now_unix_ms())?;
-        store.record_transition(&job, previous, None, Some("all bounded tasks processed"))?;
-        let previous = job.state;
-        job.transition(
-            if errors {
-                JobState::CompletedWithErrors
-            } else {
-                JobState::Completed
-            },
-            now_unix_ms(),
-        )?;
-        job.sleep_inhibitor_active = false;
-        store.record_transition(&job, previous, None, Some("job scheduler finished"))?;
-    }
+    finish_job_if_ready(&mut store, &mut job)?;
     drop(store);
     runtime
         .inhibitor
@@ -921,34 +996,30 @@ async fn run_task(
         jitter: true,
     };
     loop {
-        let (mut job, mut task) = {
-            let store = runtime.store.lock().await;
-            let job = store
+        let (job, mut task) = {
+            let mut store = runtime.store.lock().await;
+            let mut job = store
                 .load_job(job_id)?
                 .with_context(|| format!("job {job_id} disappeared"))?;
-            let task = job
+            let mut task = job
                 .tasks
                 .get(task_id)
                 .cloned()
                 .with_context(|| format!("task {task_id} disappeared"))?;
+            if matches!(job.state, JobState::Paused | JobState::Cancelled) {
+                return Ok(false);
+            }
+            if task.state == TaskState::Completed && task.checkpoint.is_complete() {
+                return Ok(true);
+            }
+            job.current_task_id = Some(task_id.into());
+            task.state = TaskState::Active;
+            task.error_category = None;
+            task.last_error = None;
+            job.tasks.insert(task_id.into(), task.clone());
+            store.save_job(&job)?;
             (job, task)
         };
-        if matches!(job.state, JobState::Paused | JobState::Cancelled) {
-            return Ok(false);
-        }
-        if task.state == TaskState::Completed && task.checkpoint.is_complete() {
-            return Ok(true);
-        }
-        job.current_task_id = Some(task_id.into());
-        task.state = TaskState::Active;
-        task.error_category = None;
-        task.last_error = None;
-        job.tasks.insert(task_id.into(), task.clone());
-        {
-            let mut store = runtime.store.lock().await;
-            store.save_job(&job)?;
-            store.save_task(job_id, &task)?;
-        }
         let _ = terminal.try_publish(format!(
             "[task {task_id}] scanning {} (attempt {})",
             task.work_unit,
@@ -978,6 +1049,15 @@ async fn run_task(
             .acquire_owned()
             .await
             .context("profile worker limiter closed")?;
+        {
+            let store = runtime.store.lock().await;
+            let current = store
+                .load_job(job_id)?
+                .with_context(|| format!("job {job_id} disappeared"))?;
+            if matches!(current.state, JobState::Paused | JobState::Cancelled) {
+                return Ok(false);
+            }
+        }
         let spec = WorkerSpec {
             job_id: job_id.into(),
             task_id: task_id.into(),
@@ -996,10 +1076,12 @@ async fn run_task(
         if let Some(identity) = process_receiver.recv().await {
             task.nmap_executable_path = Some(identity.executable_path.clone());
             task.nmap = Some(identity.clone());
-            job.tasks.insert(task_id.into(), task.clone());
             let mut store = runtime.store.lock().await;
-            store.save_job(&job)?;
-            store.save_task(job_id, &task)?;
+            let mut current = store
+                .load_job(job_id)?
+                .with_context(|| format!("job {job_id} disappeared"))?;
+            current.tasks.insert(task_id.into(), task.clone());
+            store.save_job(&current)?;
             store.record_process(job_id, task_id, "nmap", &identity, now_unix_ms())?;
         }
         match worker.await.context("worker task panicked")? {
@@ -1011,6 +1093,10 @@ async fn run_task(
                 task.checkpoint.output_parsed_and_validated = true;
                 task.checkpoint.results_committed = true;
                 task.checkpoint.mark_complete(now_unix_ms())?;
+                let mut store = runtime.store.lock().await;
+                let mut job = store
+                    .load_job(job_id)?
+                    .with_context(|| format!("job {job_id} disappeared"))?;
                 job.tasks.insert(task_id.into(), task.clone());
                 job.parsed_live_hosts.push(format!(
                     "{} host(s) up in {}",
@@ -1027,11 +1113,7 @@ async fn run_task(
                         "hosts_down": outcome.summary.hosts_down,
                     }),
                 };
-                runtime
-                    .store
-                    .lock()
-                    .await
-                    .commit_completed_task(&job, &task, &result)?;
+                store.commit_completed_task(&job, &task, &result)?;
                 let _ = terminal.try_publish(format!("[task {task_id}] checkpoint committed"));
                 return Ok(true);
             }
@@ -1041,6 +1123,20 @@ async fn run_task(
                 task.last_error = Some(failure.message.clone());
                 task.output_paths = failure.output_paths.map(|paths| *paths);
                 task.nmap = failure.process.map(|process| *process);
+                let mut store = runtime.store.lock().await;
+                let mut job = store
+                    .load_job(job_id)?
+                    .with_context(|| format!("job {job_id} disappeared"))?;
+                if matches!(job.state, JobState::Paused | JobState::Cancelled) {
+                    task.state = if job.state == JobState::Cancelled {
+                        TaskState::Cancelled
+                    } else {
+                        TaskState::Interrupted
+                    };
+                    job.tasks.insert(task_id.into(), task);
+                    store.save_job(&job)?;
+                    return Ok(false);
+                }
                 let decision = retry_policy.decide(failure.category, task.retry.count);
                 match decision {
                     RetryDecision::RetryAfter(delay) => {
@@ -1050,9 +1146,7 @@ async fn run_task(
                             Some(now_unix_ms() + delay.as_millis() as i64);
                         task.state = TaskState::RetryScheduled;
                         job.tasks.insert(task_id.into(), task.clone());
-                        let mut store = runtime.store.lock().await;
                         store.save_job(&job)?;
-                        store.save_task(job_id, &task)?;
                         drop(store);
                         let _ = terminal.try_publish(format!(
                             "[task {task_id}] {:?}; retrying in {}s",
@@ -1064,9 +1158,7 @@ async fn run_task(
                     RetryDecision::PermanentlyFailed | RetryDecision::AwaitManualRetry => {
                         task.state = TaskState::Failed;
                         job.tasks.insert(task_id.into(), task.clone());
-                        let mut store = runtime.store.lock().await;
                         store.save_job(&job)?;
-                        store.save_task(job_id, &task)?;
                         let _ = terminal
                             .try_publish(format!("[task {task_id}] failed: {}", failure.message));
                         return Ok(false);
@@ -1104,7 +1196,7 @@ async fn apply_inhibitor(
     required: bool,
     actor_uid: u32,
 ) -> Result<Response, DaemonRequestError> {
-    let Response::Job { mut job } = response else {
+    let Response::Job { job } = response else {
         return Ok(response);
     };
     let mut inhibitor = inhibitor.lock().await;
@@ -1113,9 +1205,14 @@ async fn apply_inhibitor(
     } else {
         inhibitor.release_for_job(&job.id).await
     };
-    job.sleep_inhibitor_active = inhibitor.is_active();
+    let inhibitor_active = inhibitor.is_active();
     drop(inhibitor);
 
+    let mut store = store.lock().await;
+    let mut job = store
+        .load_job(&job.id)?
+        .ok_or_else(|| DaemonRequestError::NotFound(format!("job {} does not exist", job.id)))?;
+    job.sleep_inhibitor_active = inhibitor_active;
     let detail = match &event {
         InhibitorEvent::Acquired => serde_json::json!({"state": "acquired"}),
         InhibitorEvent::Released => serde_json::json!({"state": "released"}),
@@ -1124,7 +1221,6 @@ async fn apply_inhibitor(
             serde_json::json!({"state": "acquisition_failed", "message": message})
         }
     };
-    let mut store = store.lock().await;
     store.save_job(&job)?;
     store.record_audit_event(&AuditEvent {
         id: format!("power-{}-{}", job.id, now_unix_ms()),
@@ -1134,7 +1230,7 @@ async fn apply_inhibitor(
         recorded_at_unix_ms: now_unix_ms(),
         detail,
     })?;
-    Ok(Response::Job { job })
+    Ok(Response::Job { job: Box::new(job) })
 }
 
 async fn load_job(
@@ -1619,6 +1715,328 @@ mod tests {
         .await
         .unwrap();
         daemon.await.unwrap().unwrap();
+    }
+
+    async fn run_control_change_during_worker(cancel: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("fake-nmap");
+        tokio::fs::write(&executable, br##"#!/bin/sh
+xml=''; normal=''
+while [ "$#" -gt 0 ]; do
+case "$1" in
+-oX) xml="$2"; shift 2;;
+-oN) normal="$2"; shift 2;;
+*) shift;;
+esac
+done
+touch "$0.started"
+while [ ! -f "$0.release" ]; do sleep 0.01; done
+echo fake-normal > "$normal"
+echo '<nmaprun><runstats><finished exit="success"/><hosts up="1" down="0" total="1"/></runstats></nmaprun>' > "$xml"
+"##).await.unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store = StateStore::open(directory.path().join("state.db")).unwrap();
+        let mut job = test_job(JobState::Created);
+        job.profile = "discovery".into();
+        job.work_units = vec!["127.0.0.1/32".into()];
+        store.save_job(&job).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let runtime = WorkerRuntime {
+            store: store.clone(),
+            terminals: TerminalRegistry::new(
+                directory.path().join("terminal"),
+                TerminalConfig::default(),
+            ),
+            inhibitor: Arc::new(Mutex::new(SleepInhibitor::new(false))),
+            cancellations: Arc::new(Mutex::new(HashMap::new())),
+            running: Arc::new(Mutex::new(HashSet::new())),
+            output_directory: directory.path().join("results"),
+            nmap_executable: executable.clone(),
+            export_directory: directory.path().join("exports"),
+            global_workers: Arc::new(Semaphore::new(1)),
+            profile_workers: Arc::new(HashMap::from([(
+                ScanProfile::Discovery,
+                Arc::new(Semaphore::new(1)),
+            )])),
+        };
+        let runner = runtime.clone();
+        let job_id = job.id.clone();
+        let task = tokio::spawn(async move { run_job(runner, job_id).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !executable.with_extension("started").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("synthetic worker did not start");
+        {
+            let mut store = store.lock().await;
+            let mut current = store.load_job(&job.id).unwrap().unwrap();
+            let previous = current.state;
+            current.pause_requested = !cancel;
+            current.cancellation_requested = cancel;
+            current
+                .transition(
+                    if cancel {
+                        JobState::Cancelled
+                    } else {
+                        JobState::Paused
+                    },
+                    now_unix_ms(),
+                )
+                .unwrap();
+            store
+                .record_transition(&current, previous, None, Some("test operator control"))
+                .unwrap();
+        }
+        if cancel {
+            runtime
+                .cancellations
+                .lock()
+                .await
+                .get(&job.id)
+                .unwrap()
+                .send(true)
+                .unwrap();
+        } else {
+            tokio::fs::write(executable.with_extension("release"), b"release")
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let current = store.lock().await.load_job(&job.id).unwrap().unwrap();
+        assert_eq!(
+            current.state,
+            if cancel {
+                JobState::Cancelled
+            } else {
+                JobState::Paused
+            }
+        );
+        assert_eq!(current.cancellation_requested, cancel);
+        assert_eq!(current.pause_requested, !cancel);
+        assert_eq!(
+            current.tasks.values().next().unwrap().state,
+            if cancel {
+                TaskState::Cancelled
+            } else {
+                TaskState::Completed
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_failure_preserves_operator_cancellation() {
+        run_control_change_during_worker(true).await;
+    }
+
+    #[tokio::test]
+    async fn worker_completion_preserves_operator_pause_and_evidence() {
+        run_control_change_during_worker(false).await;
+    }
+
+    async fn resume_fixture(directory: &Path) -> (WorkerRuntime, String, PathBuf) {
+        let executable = directory.join("resume-fake-nmap");
+        tokio::fs::write(&executable, br##"#!/bin/sh
+xml=''; normal=''
+while [ "$#" -gt 0 ]; do
+case "$1" in
+-oX) xml="$2"; shift 2;;
+-oN) normal="$2"; shift 2;;
+*) shift;;
+esac
+done
+echo started >> "$0.starts"
+touch "$0.started"
+while [ ! -f "$0.release" ]; do sleep 0.01; done
+echo fake-normal > "$normal"
+echo '<nmaprun><runstats><finished exit="success"/><hosts up="1" down="0" total="1"/></runstats></nmaprun>' > "$xml"
+"##).await.unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store = StateStore::open(directory.join("resume.db")).unwrap();
+        let mut job = test_job(JobState::Created);
+        job.profile = "discovery".into();
+        job.work_units = vec!["127.0.0.1/32".into(), "127.0.0.2/32".into()];
+        job.original_authorized_scopes = vec!["127.0.0.0/8".into()];
+        job.normalized_authorized_scopes = job.original_authorized_scopes.clone();
+        store.save_job(&job).unwrap();
+        let runtime = WorkerRuntime {
+            store: Arc::new(Mutex::new(store)),
+            terminals: TerminalRegistry::new(directory.join("terminal"), TerminalConfig::default()),
+            inhibitor: Arc::new(Mutex::new(SleepInhibitor::new(false))),
+            cancellations: Arc::new(Mutex::new(HashMap::new())),
+            running: Arc::new(Mutex::new(HashSet::new())),
+            output_directory: directory.join("results"),
+            nmap_executable: executable.clone(),
+            export_directory: directory.join("exports"),
+            global_workers: Arc::new(Semaphore::new(1)),
+            profile_workers: Arc::new(HashMap::from([(
+                ScanProfile::Discovery,
+                Arc::new(Semaphore::new(1)),
+            )])),
+        };
+        (runtime, job.id, executable)
+    }
+
+    async fn command_for_test(runtime: &WorkerRuntime, command: DaemonCommand) -> Response {
+        let response = dispatch(command, 0, &runtime.store, &runtime.inhibitor, runtime).await;
+        assert!(!matches!(&response, Response::Error { .. }), "{response:?}");
+        response
+    }
+
+    async fn wait_for_runner_stop(runtime: &WorkerRuntime, job_id: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while runtime.running.lock().await.contains(job_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("job runner did not stop");
+    }
+
+    #[tokio::test]
+    async fn resume_after_paused_runner_exits_finishes_only_remaining_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, id, executable) = resume_fixture(directory.path()).await;
+        command_for_test(
+            &runtime,
+            DaemonCommand::StartJob {
+                job_id: id.clone(),
+                confirmed_authorized: true,
+            },
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !executable.with_extension("started").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        command_for_test(&runtime, DaemonCommand::PauseJob { job_id: id.clone() }).await;
+        tokio::fs::write(executable.with_extension("release"), b"release")
+            .await
+            .unwrap();
+        wait_for_runner_stop(&runtime, &id).await;
+        let paused = runtime.store.lock().await.load_job(&id).unwrap().unwrap();
+        assert_eq!(paused.state, JobState::Paused);
+        assert_eq!(
+            paused
+                .tasks
+                .values()
+                .filter(|t| t.state == TaskState::Completed)
+                .count(),
+            1
+        );
+        command_for_test(&runtime, DaemonCommand::ResumeJob { job_id: id.clone() }).await;
+        wait_for_runner_stop(&runtime, &id).await;
+        let store = runtime.store.lock().await;
+        let completed = store.load_job(&id).unwrap().unwrap();
+        assert_eq!(completed.state, JobState::Completed);
+        assert!(completed
+            .tasks
+            .values()
+            .all(|t| t.state == TaskState::Completed && t.checkpoint.is_complete()));
+        for task in completed.tasks.values() {
+            assert_eq!(store.result_count_for_task(&task.id).unwrap(), 1);
+        }
+        assert_eq!(
+            std::fs::read_to_string(executable.with_extension("starts"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_before_runner_retirement_keeps_its_registration_alive() {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, id, executable) = resume_fixture(directory.path()).await;
+        initialize_job_tasks(&runtime, &id, false).await.unwrap();
+        command_for_test(&runtime, DaemonCommand::PauseJob { job_id: id.clone() }).await;
+        // Model the exact window after a paused pass, before its supervisor
+        // retires. Resume must not spawn a competing runner or lose this one.
+        runtime.running.lock().await.insert(id.clone());
+        command_for_test(&runtime, DaemonCommand::ResumeJob { job_id: id.clone() }).await;
+        assert!(finish_runner_pass(&runtime, &id, true).await.unwrap());
+        assert_eq!(runtime.running.lock().await.len(), 1);
+        tokio::fs::write(executable.with_extension("release"), b"release")
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            supervise_job(runtime.clone(), id.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(!runtime.running.lock().await.contains(&id));
+        assert_eq!(
+            runtime
+                .store
+                .lock()
+                .await
+                .load_job(&id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::Completed
+        );
+        assert_eq!(
+            std::fs::read_to_string(executable.with_extension("starts"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_between_paused_break_and_finalization_cannot_skip_pending_tasks() {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, id, _) = resume_fixture(directory.path()).await;
+        initialize_job_tasks(&runtime, &id, false).await.unwrap();
+        let mut store = runtime.store.lock().await;
+        let mut job = store.load_job(&id).unwrap().unwrap();
+        job.transition(JobState::Paused, now_unix_ms()).unwrap();
+        store.save_job(&job).unwrap();
+        // The task loop observed Paused. The operator resumes before its
+        // finalization reads the latest aggregate; work is still pending.
+        job.transition(JobState::ScanningPorts, now_unix_ms())
+            .unwrap();
+        store.save_job(&job).unwrap();
+        finish_job_if_ready(&mut store, &mut job).unwrap();
+        assert_eq!(
+            store.load_job(&id).unwrap().unwrap().state,
+            JobState::ScanningPorts
+        );
+        assert!(job.tasks.values().all(|t| t.state == TaskState::Pending));
+    }
+
+    #[tokio::test]
+    async fn pausing_and_resuming_created_job_does_not_authorize_scanning() {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, id, executable) = resume_fixture(directory.path()).await;
+        command_for_test(&runtime, DaemonCommand::PauseJob { job_id: id.clone() }).await;
+        command_for_test(&runtime, DaemonCommand::ResumeJob { job_id: id.clone() }).await;
+        assert_eq!(
+            runtime
+                .store
+                .lock()
+                .await
+                .load_job(&id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::Created
+        );
+        assert!(runtime.running.lock().await.is_empty());
+        assert!(!executable.with_extension("started").exists());
+        assert_eq!(runtime.inhibitor.lock().await.required_job_count(), 0);
     }
 
     fn test_job(state: JobState) -> ScanJob {

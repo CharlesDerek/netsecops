@@ -750,3 +750,36 @@ Docker is optional for native location scans. The self-test reports it as `SKIP`
 - Dry run and self-test never perform a network scan.
 - The toolkit does not exploit hosts, guess credentials, evade monitoring, or determine compliance.
 - Protect scan results because they may contain sensitive infrastructure details.
+
+### Durable evidence identity and replay handling
+
+SQLite writes now enforce task ownership across job snapshots, task updates,
+attempts and process records. A task ID cannot migrate to another job, and a
+completed checkpoint cannot be reopened or erased by a stale snapshot. Job
+schema versions are validated during reads as well as writes.
+
+Completion is transactional: the aggregate and checkpoint must describe the
+same task. Replaying identical task facts and result payload is a no-op, even
+with a fresh result-envelope ID or recording time. Conflicting evidence returns
+an explicit error and preserves the original job, checkpoint and result. A
+legacy completed task with no result can be repaired by submitting the identical
+checkpoint with its missing result; it is no longer silently treated as committed.
+Schema initialization reserves the SQLite writer before checking the version,
+preventing concurrent initializers from both attempting the same migration.
+
+These checks apply to writes through `StateStore`; they do not rewrite existing
+records or replace the daemon's operator-confirmation and scope boundaries.
+
+Job snapshots and their task rows now commit in the same SQLite transaction.
+Concurrent first-time openers retry transient WAL/migration lock contention
+within a bounded initialization window; non-lock errors still fail immediately.
+
+Worker updates reload the current job under the controller lock, so completion,
+failure and process-identity observations preserve later operator pause/cancel
+requests. Cancellation is persisted before the child is notified. Resuming a
+previously running job starts its remaining work even after the old scheduler
+has exited; runner registration and retirement coordinate to close the resume
+race. A paused job that was never started returns to Created and still needs
+explicit StartJob authorization. Completed checkpoints are reused, not scanned
+again. Synthetic subprocess tests exercise these paths without running Nmap or
+contacting a target network.

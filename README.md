@@ -826,8 +826,10 @@ concurrently for at most one second (or the remaining execution deadline), so an
 inherited open pipe cannot strand completion or hide already-finished diagnostics.
 The separate Nmap XML and normal result artifacts remain the checkpoint evidence.
 
-Each worker stdout/stderr diagnostic log now has a 16 MiB append budget across
-retries. Once reached, a truncation marker is written and later diagnostic lines
-continue to the live terminal/recent-output buffer without growing that file.
-Existing oversized logs are preserved but no longer appended. XML and normal
-scan result artifacts are unaffected by the diagnostic-log cap.
+Each worker stdout/stderr reader has a 16 MiB append budget measured from the
+existing diagnostic file size. The two readers share a log path, so simultaneous
+readers can grow a fresh shared log to at most 32 MiB; retries stop appending once
+the existing file exceeds 16 MiB. Truncation markers indicate omitted output.
+Live terminal/recent-output buffers keep receiving diagnostic lines. Existing
+oversized logs are preserved without further growth. XML and normal scan result
+artifacts are unaffected by this diagnostic-log budget.

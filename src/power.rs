@@ -128,19 +128,34 @@ impl SleepInhibitor {
     }
 
     async fn release_process(&mut self) {
-        if let Some(group) = self.process_group.take() {
+        // Retain ownership across awaits: cancellation must leave Drop able to
+        // clean up the inhibitor and its process group.
+        if let Some(group) = self.process_group {
             let _ = killpg(Pid::from_raw(group), Signal::SIGTERM);
         }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.wait().await;
+        if let Some(child) = self.child.as_mut() {
+            let reaped = matches!(
+                tokio::time::timeout(Duration::from_millis(250), child.wait()).await,
+                Ok(Ok(_))
+            );
+            if !reaped {
+                if let Some(group) = self.process_group {
+                    let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+                }
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            }
         }
+        self.child = None;
+        self.process_group = None;
     }
 }
 
 impl Drop for SleepInhibitor {
     fn drop(&mut self) {
         if let Some(group) = self.process_group {
-            let _ = killpg(Pid::from_raw(group), Signal::SIGTERM);
+            // Drop cannot await a grace period, including when release was cancelled.
+            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
         }
     }
 }
@@ -159,7 +174,7 @@ async fn acquire_inhibitor(executable: &Path) -> Result<(Child, i32), PowerError
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(false);
+        .kill_on_drop(true);
     command.process_group(0);
     let mut child = command.spawn()?;
     let pid = child
@@ -338,6 +353,69 @@ mod tests {
         assert_eq!(inhibitor.required_job_count(), 1);
         inhibitor.release_for_job("job-1").await;
         assert_eq!(inhibitor.required_job_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn term_ignoring_inhibitor_is_killed_and_reaped_within_release_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let fake = directory.path().join("systemd-inhibit");
+        tokio::fs::write(&fake, b"#!/bin/sh\ntrap '' TERM\nexec sleep 60\n")
+            .await
+            .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut inhibitor = SleepInhibitor::with_executable(true, fake);
+        assert_eq!(
+            inhibitor.require_for_job("job-1").await,
+            InhibitorEvent::Acquired
+        );
+        let group = inhibitor.process_group.unwrap();
+        let released = tokio::time::timeout(Duration::from_secs(2), inhibitor.release_all()).await;
+        if released.is_err() {
+            // Cleanup even when demonstrating the unfixed unbounded wait.
+            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        }
+        assert_eq!(
+            released.expect("inhibitor release must have a deadline"),
+            InhibitorEvent::Released
+        );
+        assert!(!inhibitor.is_active());
+        assert_eq!(inhibitor.required_job_count(), 0);
+        assert_eq!(
+            nix::sys::signal::kill(Pid::from_raw(group), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_release_retains_process_ownership_for_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let fake = directory.path().join("systemd-inhibit");
+        tokio::fs::write(&fake, b"#!/bin/sh\ntrap '' TERM\nexec sleep 60\n")
+            .await
+            .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut inhibitor = SleepInhibitor::with_executable(true, fake);
+        assert_eq!(
+            inhibitor.require_for_job("job-1").await,
+            InhibitorEvent::Acquired
+        );
+        let group = inhibitor.process_group.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), inhibitor.release_all())
+                .await
+                .is_err()
+        );
+        assert!(inhibitor.is_active());
+        drop(inhibitor);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while nix::sys::signal::kill(Pid::from_raw(group), None)
+                != Err(nix::errno::Errno::ESRCH)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled release must not orphan the inhibitor");
     }
 
     #[tokio::test]

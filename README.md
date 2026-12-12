@@ -783,3 +783,10 @@ race. A paused job that was never started returns to Created and still needs
 explicit StartJob authorization. Completed checkpoints are reused, not scanned
 again. Synthetic subprocess tests exercise these paths without running Nmap or
 contacting a target network.
+
+Network safety observations now revalidate the current job, network context and
+work units before applying a pause. They retain newer task/evidence updates,
+interrupt the active worker, and prevent launches or retries while waiting for
+the network. Accepted daemon shutdown fences new work and interrupts backoff
+without restarting the scheduler; interrupted jobs remain recoverable. Shutdown
+still completes if the requesting client disconnects before receiving its reply.

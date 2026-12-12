@@ -5,7 +5,10 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -51,6 +54,7 @@ struct WorkerRuntime {
     inhibitor: Arc<Mutex<SleepInhibitor>>,
     cancellations: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     running: Arc<Mutex<HashSet<String>>>,
+    stopping: Arc<AtomicBool>,
     output_directory: PathBuf,
     nmap_executable: PathBuf,
     export_directory: PathBuf,
@@ -92,6 +96,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
         inhibitor: Arc::clone(&inhibitor),
         cancellations: Arc::new(Mutex::new(HashMap::new())),
         running: Arc::new(Mutex::new(HashSet::new())),
+        stopping: Arc::new(AtomicBool::new(false)),
         output_directory: config.output_directory.clone(),
         nmap_executable: config.nmap_executable.clone(),
         export_directory: config.export_directory.clone(),
@@ -124,11 +129,7 @@ pub async fn run(config: DaemonConfig) -> Result<()> {
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
     let (monitor_stop_tx, monitor_stop_rx) = watch::channel(false);
     let mut connections = JoinSet::new();
-    connections.spawn(environment_monitor(
-        Arc::clone(&store),
-        Arc::clone(&inhibitor),
-        monitor_stop_rx,
-    ));
+    connections.spawn(environment_monitor(runtime.clone(), monitor_stop_rx));
 
     loop {
         tokio::select! {
@@ -214,8 +215,7 @@ async fn recover_incomplete_jobs(runtime: &WorkerRuntime) -> Result<()> {
 }
 
 async fn environment_monitor(
-    store: Arc<Mutex<StateStore>>,
-    inhibitor: Arc<Mutex<SleepInhibitor>>,
+    runtime: WorkerRuntime,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut detector = power::SuspendDetector::new(std::time::Duration::from_secs(2));
@@ -225,7 +225,7 @@ async fn environment_monitor(
             _ = interval.tick() => {
                 if let Some(duration) = detector.sample() {
                     let now = now_unix_ms();
-                    store.lock().await.record_audit_event(&AuditEvent {
+                    runtime.store.lock().await.record_audit_event(&AuditEvent {
                         id: format!("suspend-{now}"),
                         job_id: None,
                         actor_uid: None,
@@ -234,7 +234,7 @@ async fn environment_monitor(
                         detail: serde_json::json!({"estimated_duration_ms": duration.as_millis()}),
                     })?;
                 }
-                reconcile_job_networks(&store, &inhibitor).await?;
+                reconcile_job_networks(&runtime).await?;
             }
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
@@ -246,14 +246,11 @@ async fn environment_monitor(
     Ok(())
 }
 
-async fn reconcile_job_networks(
-    store: &Arc<Mutex<StateStore>>,
-    inhibitor: &Arc<Mutex<SleepInhibitor>>,
-) -> Result<()> {
-    let jobs = store.lock().await.list_nonterminal_jobs()?;
+async fn reconcile_job_networks(runtime: &WorkerRuntime) -> Result<()> {
+    let jobs = runtime.store.lock().await.list_nonterminal_jobs()?;
     let routes = network::read_ipv4_routes("/proc/net/route").unwrap_or_default();
-    for mut job in jobs {
-        if matches!(job.state, JobState::Paused | JobState::WaitingForNetwork) {
+    for job in jobs {
+        if !executable_job_state(job.state) {
             continue;
         }
         let Some(recorded) = &job.network else {
@@ -280,29 +277,61 @@ async fn reconcile_job_networks(
             .map(|scope| scope.network());
         let Some(target) = target else { continue };
         let change = network::detect_change(&expected, current.as_ref(), target, &routes);
-        if change == NetworkChange::Unchanged {
-            continue;
-        }
-        let previous = job.state;
-        let next = match change {
-            NetworkChange::InterfaceUnavailable
-            | NetworkChange::InterfaceDown
-            | NetworkChange::RouteUnavailable { .. } => JobState::WaitingForNetwork,
-            _ => JobState::Paused,
-        };
-        job.transition(next, now_unix_ms())
-            .map_err(|error| anyhow::anyhow!(error))?;
-        job.last_error = Some(format!("network safety pause: {change:?}"));
-        job.sleep_inhibitor_active = false;
-        inhibitor.lock().await.release_for_job(&job.id).await;
-        store.lock().await.record_transition(
-            &job,
-            previous,
-            None,
-            Some("automatic network safety pause"),
-        )?;
+        apply_network_observation(runtime, &job, change).await?;
     }
     Ok(())
+}
+
+async fn apply_network_observation(
+    runtime: &WorkerRuntime,
+    observed: &ScanJob,
+    change: NetworkChange,
+) -> Result<bool> {
+    if change == NetworkChange::Unchanged {
+        return Ok(false);
+    }
+    // Lock order: inhibitor -> cancellations -> store. Reload only after the
+    // potentially slow inhibitor lock; never write an observed job snapshot.
+    // Holding the inhibitor through release orders a concurrent resume's
+    // reacquisition after this safety pause, without rewriting its newer state.
+    let mut inhibitor = runtime.inhibitor.lock().await;
+    let cancellations = runtime.cancellations.lock().await;
+    let mut store = runtime.store.lock().await;
+    let Some(mut current) = store.load_job(&observed.id)? else {
+        return Ok(false);
+    };
+    if !executable_job_state(current.state)
+        || current.network != observed.network
+        || current.work_units != observed.work_units
+    {
+        return Ok(false);
+    }
+    let previous = current.state;
+    let next = match change {
+        NetworkChange::InterfaceUnavailable
+        | NetworkChange::InterfaceDown
+        | NetworkChange::RouteUnavailable { .. } => JobState::WaitingForNetwork,
+        _ => JobState::Paused,
+    };
+    current.transition(next, now_unix_ms())?;
+    current.last_error = Some(format!("network safety pause: {change:?}"));
+    current.sleep_inhibitor_active = false;
+    store.record_transition(
+        &current,
+        previous,
+        None,
+        Some("automatic network safety pause"),
+    )?;
+    // The same verified-process cancellation path used by operator control
+    // stops scanning when its authorized network context is no longer valid.
+    // Durable Waiting/Paused state makes the worker outcome an interruption.
+    if let Some(sender) = cancellations.get(&current.id) {
+        let _ = sender.send(true);
+    }
+    drop(store);
+    drop(cancellations);
+    inhibitor.release_for_job(&current.id).await;
+    Ok(true)
 }
 
 async fn handle_connection(stream: UnixStream, context: ConnectionContext) -> Result<()> {
@@ -386,10 +415,13 @@ async fn handle_connection(stream: UnixStream, context: ConnectionContext) -> Re
         &context.runtime,
     )
     .await;
-    write_message(reader.get_mut(), &response).await?;
+    let delivery = write_message(reader.get_mut(), &response).await;
     if wants_shutdown && matches!(response, Response::Ok) {
+        // Acceptance already fenced new work. A disconnected caller must not
+        // leave that stopped runtime serving forever without its shutdown signal.
         let _ = context.shutdown_tx.send(()).await;
     }
+    delivery?;
     Ok(())
 }
 
@@ -639,6 +671,9 @@ async fn dispatch_inner(
                     active.len()
                 )));
             }
+            // Fence all new registrations before draining an accepted shutdown.
+            // Rejected non-forced shutdown leaves the runtime unchanged.
+            runtime.stopping.store(true, Ordering::SeqCst);
             if force {
                 let senders = runtime
                     .cancellations
@@ -769,7 +804,7 @@ fn executable_job_state(state: JobState) -> bool {
 
 async fn register_job_runner(runtime: &WorkerRuntime, job_id: &str) -> bool {
     let mut running = runtime.running.lock().await;
-    if !running.insert(job_id.into()) {
+    if runtime.stopping.load(Ordering::SeqCst) || !running.insert(job_id.into()) {
         return false;
     }
     let runtime = runtime.clone();
@@ -817,6 +852,7 @@ async fn finish_runner_pass(
     let mut running = runtime.running.lock().await;
     let store = runtime.store.lock().await;
     let resume = succeeded
+        && !runtime.stopping.load(Ordering::SeqCst)
         && store
             .load_job(job_id)?
             .is_some_and(|job| executable_job_state(job.state));
@@ -864,6 +900,9 @@ fn finish_job_if_ready(store: &mut StateStore, job: &mut ScanJob) -> Result<()> 
 }
 
 async fn run_job(runtime: WorkerRuntime, job_id: String) -> Result<()> {
+    if runtime.stopping.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let terminal = runtime.terminals.get_or_open(&job_id).await?;
     let _ = terminal.try_publish(format!("[job {job_id}] daemon scheduler started"));
     let event = runtime
@@ -890,7 +929,7 @@ async fn run_job(runtime: WorkerRuntime, job_id: String) -> Result<()> {
             .await
             .load_job(&job_id)?
             .map(|job| job.state);
-        if matches!(state, Some(JobState::Paused | JobState::Cancelled)) {
+        if runtime.stopping.load(Ordering::SeqCst) || !state.is_some_and(executable_job_state) {
             break;
         }
         run_task(&runtime, &job_id, &task_id, &terminal).await?;
@@ -901,7 +940,21 @@ async fn run_job(runtime: WorkerRuntime, job_id: String) -> Result<()> {
     let Some(mut job) = store.load_job(&job_id)? else {
         return Ok(());
     };
-    finish_job_if_ready(&mut store, &mut job)?;
+    if runtime.stopping.load(Ordering::SeqCst) {
+        if executable_job_state(job.state) && job.state != JobState::Interrupted {
+            let previous = job.state;
+            job.transition(JobState::Interrupted, now_unix_ms())?;
+            job.sleep_inhibitor_active = false;
+            store.record_transition(
+                &job,
+                previous,
+                None,
+                Some("daemon shutdown interrupted scheduler"),
+            )?;
+        }
+    } else {
+        finish_job_if_ready(&mut store, &mut job)?;
+    }
     drop(store);
     runtime
         .inhibitor
@@ -922,6 +975,9 @@ async fn initialize_job_tasks(
     let mut job = store
         .load_job(job_id)?
         .with_context(|| format!("job {job_id} does not exist"))?;
+    if job.state != JobState::Created && !executable_job_state(job.state) {
+        return Ok(());
+    }
     if job.state == JobState::Created {
         for next in [
             JobState::ValidatingScope,
@@ -1006,7 +1062,7 @@ async fn run_task(
                 .get(task_id)
                 .cloned()
                 .with_context(|| format!("task {task_id} disappeared"))?;
-            if matches!(job.state, JobState::Paused | JobState::Cancelled) {
+            if runtime.stopping.load(Ordering::SeqCst) || !executable_job_state(job.state) {
                 return Ok(false);
             }
             if task.state == TaskState::Completed && task.checkpoint.is_complete() {
@@ -1029,6 +1085,7 @@ async fn run_task(
         let profile = ScanProfile::parse(&job.profile).context("validated profile disappeared")?;
         let timing = ScanTiming::parse(&job.timing).context("validated timing disappeared")?;
         let (cancel_sender, control) = WorkerControl::channel();
+        let mut retry_cancel = cancel_sender.subscribe();
         runtime
             .cancellations
             .lock()
@@ -1050,11 +1107,24 @@ async fn run_task(
             .await
             .context("profile worker limiter closed")?;
         {
-            let store = runtime.store.lock().await;
-            let current = store
+            let mut store = runtime.store.lock().await;
+            let mut current = store
                 .load_job(job_id)?
                 .with_context(|| format!("job {job_id} disappeared"))?;
-            if matches!(current.state, JobState::Paused | JobState::Cancelled) {
+            if runtime.stopping.load(Ordering::SeqCst) || !executable_job_state(current.state) {
+                if !current.state.is_terminal() || current.state == JobState::Cancelled {
+                    let cancelled = current.state == JobState::Cancelled;
+                    if let Some(task) = current.tasks.get_mut(task_id) {
+                        if task.state == TaskState::Active {
+                            task.state = if cancelled {
+                                TaskState::Cancelled
+                            } else {
+                                TaskState::Interrupted
+                            };
+                            store.save_job(&current)?;
+                        }
+                    }
+                }
                 return Ok(false);
             }
         }
@@ -1127,7 +1197,7 @@ async fn run_task(
                 let mut job = store
                     .load_job(job_id)?
                     .with_context(|| format!("job {job_id} disappeared"))?;
-                if matches!(job.state, JobState::Paused | JobState::Cancelled) {
+                if runtime.stopping.load(Ordering::SeqCst) || !executable_job_state(job.state) {
                     task.state = if job.state == JobState::Cancelled {
                         TaskState::Cancelled
                     } else {
@@ -1153,7 +1223,10 @@ async fn run_task(
                             failure.category,
                             delay.as_secs()
                         ));
-                        tokio::time::sleep(delay).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {},
+                            _ = retry_cancel.changed() => {},
+                        }
                     }
                     RetryDecision::PermanentlyFailed | RetryDecision::AwaitManualRetry => {
                         task.state = TaskState::Failed;
@@ -1750,6 +1823,7 @@ echo '<nmaprun><runstats><finished exit="success"/><hosts up="1" down="0" total=
             inhibitor: Arc::new(Mutex::new(SleepInhibitor::new(false))),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             running: Arc::new(Mutex::new(HashSet::new())),
+            stopping: Arc::new(AtomicBool::new(false)),
             output_directory: directory.path().join("results"),
             nmap_executable: executable.clone(),
             export_directory: directory.path().join("exports"),
@@ -1870,6 +1944,7 @@ echo '<nmaprun><runstats><finished exit="success"/><hosts up="1" down="0" total=
             inhibitor: Arc::new(Mutex::new(SleepInhibitor::new(false))),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             running: Arc::new(Mutex::new(HashSet::new())),
+            stopping: Arc::new(AtomicBool::new(false)),
             output_directory: directory.join("results"),
             nmap_executable: executable.clone(),
             export_directory: directory.join("exports"),
@@ -2037,6 +2112,392 @@ echo '<nmaprun><runstats><finished exit="success"/><hosts up="1" down="0" total=
         assert!(runtime.running.lock().await.is_empty());
         assert!(!executable.with_extension("started").exists());
         assert_eq!(runtime.inhibitor.lock().await.required_job_count(), 0);
+    }
+
+    async fn network_fixture_snapshot(runtime: &WorkerRuntime, id: &str) -> ScanJob {
+        let mut store = runtime.store.lock().await;
+        let mut job = store.load_job(id).unwrap().unwrap();
+        job.network = Some(crate::job::NetworkSnapshot {
+            interface: "synthetic-interface".into(),
+            source_ip: "192.0.2.10".into(),
+            gateway: None,
+        });
+        store.save_job(&job).unwrap();
+        job
+    }
+
+    #[tokio::test]
+    async fn stale_network_observation_cannot_overwrite_terminal_operator_state() {
+        for terminal in [JobState::Cancelled, JobState::Completed] {
+            let directory = tempfile::tempdir().unwrap();
+            let (runtime, id, _) = resume_fixture(directory.path()).await;
+            let mut observed = network_fixture_snapshot(&runtime, &id).await;
+            observed.state = JobState::ScanningPorts;
+            runtime.store.lock().await.save_job(&observed).unwrap();
+            let inhibitor = runtime.inhibitor.lock().await;
+            let paused_runtime = runtime.clone();
+            let pause = tokio::spawn(async move {
+                apply_network_observation(
+                    &paused_runtime,
+                    &observed,
+                    NetworkChange::InterfaceUnavailable,
+                )
+                .await
+            });
+            let mut current = runtime.store.lock().await.load_job(&id).unwrap().unwrap();
+            current.state = terminal;
+            current.last_error = Some("newer durable operator decision".into());
+            runtime.store.lock().await.save_job(&current).unwrap();
+            drop(inhibitor);
+            assert!(!pause.await.unwrap().unwrap());
+            assert_eq!(
+                runtime.store.lock().await.load_job(&id).unwrap().unwrap(),
+                current
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn network_pause_preserves_newer_task_progress_and_rejects_changed_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, id, _) = resume_fixture(directory.path()).await;
+        initialize_job_tasks(&runtime, &id, false).await.unwrap();
+        let observed = network_fixture_snapshot(&runtime, &id).await;
+        let mut current = observed.clone();
+        current.tasks.values_mut().next().unwrap().last_error =
+            Some("newer task observation".into());
+        current.parsed_live_hosts.push("newer evidence".into());
+        runtime.store.lock().await.save_job(&current).unwrap();
+        assert!(
+            apply_network_observation(&runtime, &observed, NetworkChange::InterfaceDown)
+                .await
+                .unwrap()
+        );
+        let paused = runtime.store.lock().await.load_job(&id).unwrap().unwrap();
+        assert_eq!(paused.state, JobState::WaitingForNetwork);
+        assert_eq!(paused.tasks, current.tasks);
+        assert_eq!(paused.parsed_live_hosts, current.parsed_live_hosts);
+        current.network.as_mut().unwrap().source_ip = "192.0.2.20".into();
+        runtime.store.lock().await.save_job(&current).unwrap();
+        assert!(
+            !apply_network_observation(&runtime, &observed, NetworkChange::InterfaceDown)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            runtime.store.lock().await.load_job(&id).unwrap().unwrap(),
+            current
+        );
+    }
+
+    #[tokio::test]
+    async fn network_safety_pause_interrupts_active_worker_and_blocks_following_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, id, executable) = resume_fixture(directory.path()).await;
+        network_fixture_snapshot(&runtime, &id).await;
+        command_for_test(
+            &runtime,
+            DaemonCommand::StartJob {
+                job_id: id.clone(),
+                confirmed_authorized: true,
+            },
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !executable.with_extension("started").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let observed = runtime.store.lock().await.load_job(&id).unwrap().unwrap();
+        assert!(apply_network_observation(
+            &runtime,
+            &observed,
+            NetworkChange::InterfaceUnavailable
+        )
+        .await
+        .unwrap());
+        wait_for_runner_stop(&runtime, &id).await;
+        let job = runtime.store.lock().await.load_job(&id).unwrap().unwrap();
+        assert_eq!(job.state, JobState::WaitingForNetwork);
+        assert_eq!(
+            job.tasks
+                .values()
+                .filter(|t| t.state == TaskState::Interrupted)
+                .count(),
+            1
+        );
+        assert_eq!(
+            job.tasks
+                .values()
+                .filter(|t| t.state == TaskState::Pending)
+                .count(),
+            1
+        );
+        assert!(job
+            .last_error
+            .as_deref()
+            .unwrap()
+            .starts_with("network safety pause"));
+        // Even an already-queued scheduler cannot launch another scan while waiting.
+        run_job(runtime.clone(), id.clone()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(executable.with_extension("starts"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            runtime
+                .store
+                .lock()
+                .await
+                .load_job(&id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::WaitingForNetwork
+        );
+    }
+
+    #[tokio::test]
+    async fn network_pause_while_waiting_for_worker_permit_prevents_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, id, executable) = resume_fixture(directory.path()).await;
+        network_fixture_snapshot(&runtime, &id).await;
+        let permit = runtime
+            .global_workers
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        command_for_test(
+            &runtime,
+            DaemonCommand::StartJob {
+                job_id: id.clone(),
+                confirmed_authorized: true,
+            },
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runtime.cancellations.lock().await.contains_key(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let observed = runtime.store.lock().await.load_job(&id).unwrap().unwrap();
+        assert!(
+            apply_network_observation(&runtime, &observed, NetworkChange::InterfaceDown)
+                .await
+                .unwrap()
+        );
+        drop(permit);
+        wait_for_runner_stop(&runtime, &id).await;
+        assert!(!executable.with_extension("started").exists());
+        let job = runtime.store.lock().await.load_job(&id).unwrap().unwrap();
+        assert_eq!(job.state, JobState::WaitingForNetwork);
+        assert!(job.tasks.values().all(|t| t.state != TaskState::Active));
+    }
+
+    #[tokio::test]
+    async fn network_pause_wakes_retry_backoff_without_starting_another_attempt() {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, id, executable) = resume_fixture(directory.path()).await;
+        tokio::fs::write(
+            &executable,
+            b"#!/bin/sh\necho started >> \"$0.starts\"\nexit 1\n",
+        )
+        .await
+        .unwrap();
+        network_fixture_snapshot(&runtime, &id).await;
+        command_for_test(
+            &runtime,
+            DaemonCommand::StartJob {
+                job_id: id.clone(),
+                confirmed_authorized: true,
+            },
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let job = runtime.store.lock().await.load_job(&id).unwrap().unwrap();
+                if job
+                    .tasks
+                    .values()
+                    .any(|t| t.state == TaskState::RetryScheduled)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let observed = runtime.store.lock().await.load_job(&id).unwrap().unwrap();
+        assert!(
+            apply_network_observation(&runtime, &observed, NetworkChange::InterfaceDown)
+                .await
+                .unwrap()
+        );
+        // The configured retry delay is at least five seconds. Safety control
+        // must wake it immediately, not wait for another attempt to be launched.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wait_for_runner_stop(&runtime, &id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(executable.with_extension("starts"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            runtime
+                .store
+                .lock()
+                .await
+                .load_job(&id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::WaitingForNetwork
+        );
+    }
+
+    #[tokio::test]
+    async fn forced_shutdown_during_retry_backoff_does_not_restart_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, id, executable) = resume_fixture(directory.path()).await;
+        tokio::fs::write(
+            &executable,
+            b"#!/bin/sh\necho started >> \"$0.starts\"\nexit 1\n",
+        )
+        .await
+        .unwrap();
+        command_for_test(
+            &runtime,
+            DaemonCommand::StartJob {
+                job_id: id.clone(),
+                confirmed_authorized: true,
+            },
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let job = runtime.store.lock().await.load_job(&id).unwrap().unwrap();
+                if job
+                    .tasks
+                    .values()
+                    .any(|t| t.state == TaskState::RetryScheduled)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            command_for_test(&runtime, DaemonCommand::Shutdown { force: true }),
+        )
+        .await
+        .unwrap();
+        assert!(runtime.stopping.load(Ordering::SeqCst));
+        assert!(runtime.running.lock().await.is_empty());
+        assert_eq!(
+            runtime
+                .store
+                .lock()
+                .await
+                .load_job(&id)
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::Interrupted
+        );
+        assert_eq!(
+            std::fs::read_to_string(executable.with_extension("starts"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert!(!register_job_runner(&runtime, &id).await);
+    }
+
+    #[tokio::test]
+    async fn shutdown_fence_is_set_only_after_acceptance_and_blocks_registration() {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, id, executable) = resume_fixture(directory.path()).await;
+        let rejected = dispatch(
+            DaemonCommand::Shutdown { force: false },
+            0,
+            &runtime.store,
+            &runtime.inhibitor,
+            &runtime,
+        )
+        .await;
+        assert!(matches!(rejected, Response::Error { .. }));
+        assert!(!runtime.stopping.load(Ordering::SeqCst));
+        let mut job = runtime.store.lock().await.load_job(&id).unwrap().unwrap();
+        job.state = JobState::Cancelled;
+        runtime.store.lock().await.save_job(&job).unwrap();
+        command_for_test(&runtime, DaemonCommand::Shutdown { force: false }).await;
+        assert!(runtime.stopping.load(Ordering::SeqCst));
+        assert!(!register_job_runner(&runtime, &id).await);
+        assert!(!executable.with_extension("started").exists());
+    }
+
+    #[tokio::test]
+    async fn disconnected_shutdown_client_cannot_strand_an_accepted_stop() {
+        for (force, nonterminal, accepted) in [
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (runtime, id, _) = resume_fixture(directory.path()).await;
+            if !nonterminal {
+                let mut store = runtime.store.lock().await;
+                let mut job = store.load_job(&id).unwrap().unwrap();
+                job.state = JobState::Cancelled;
+                store.save_job(&job).unwrap();
+            }
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let credential = server.peer_cred().unwrap();
+            let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+            let context = ConnectionContext {
+                socket_owner_uid: credential.uid(),
+                socket_group_gid: credential.gid(),
+                store: runtime.store.clone(),
+                terminals: runtime.terminals.clone(),
+                inhibitor: runtime.inhibitor.clone(),
+                runtime: runtime.clone(),
+                shutdown_tx,
+            };
+            write_message(
+                &mut client,
+                &crate::ipc::Request::new(DaemonCommand::Shutdown { force }),
+            )
+            .await
+            .unwrap();
+            // The complete request is queued, but the peer cannot accept a reply.
+            drop(client);
+            assert!(handle_connection(server, context).await.is_err());
+            assert_eq!(runtime.stopping.load(Ordering::SeqCst), accepted);
+            assert_eq!(
+                shutdown_rx.try_recv().is_ok(),
+                accepted,
+                "shutdown delivery must depend on acceptance, not response delivery"
+            );
+        }
     }
 
     fn test_job(state: JobState) -> ScanJob {

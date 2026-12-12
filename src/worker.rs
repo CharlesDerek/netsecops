@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{File, OpenOptions},
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::watch,
     task::JoinHandle,
@@ -31,6 +31,9 @@ use crate::job::{FailureCategory, OutputPaths, ProcessIdentity, ScanTask, TaskSt
 use crate::terminal::TerminalHub;
 
 const OUTPUT_TAIL_LINES: usize = 1_000;
+const MAX_NMAP_XML_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_NMAP_XML_DEPTH: usize = 128;
+const MAX_NMAP_XML_ATTRIBUTES: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -468,46 +471,128 @@ pub fn terminate_verified_process_group(expected: &ProcessIdentity) -> Result<bo
 }
 
 pub async fn parse_nmap_xml(path: &Path) -> Result<NmapSummary, String> {
-    let xml = tokio::fs::read(path)
+    // Nonblocking open prevents a substituted FIFO from hanging before the
+    // regular-file check. It does not change reads from ordinary output files.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(path)
         .await
         .map_err(|error| format!("read {}: {error}", path.display()))?;
-    let mut reader = Reader::from_reader(xml.as_slice());
+    let metadata = file.metadata().await.map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("Nmap XML output must be a regular file".into());
+    }
+    if metadata.len() > MAX_NMAP_XML_BYTES {
+        return Err("Nmap XML exceeds the 64 MiB output budget".into());
+    }
+    // Also cap the read itself: metadata alone cannot bound a growing file.
+    let mut xml = Vec::new();
+    file.take(MAX_NMAP_XML_BYTES + 1)
+        .read_to_end(&mut xml)
+        .await
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    if xml.len() as u64 > MAX_NMAP_XML_BYTES {
+        return Err("Nmap XML exceeds the 64 MiB output budget".into());
+    }
+    parse_nmap_document(&xml).map_err(|error| format!("parse {}: {error}", path.display()))
+}
+
+fn parse_nmap_document(xml: &[u8]) -> Result<NmapSummary, String> {
+    std::str::from_utf8(xml).map_err(|_| "Nmap XML is not valid UTF-8")?;
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut stack: Vec<Vec<u8>> = Vec::new();
     let mut saw_root = false;
-    let mut hosts_up = None;
-    let mut hosts_down = None;
-    let mut finished_successfully = false;
+    let mut saw_runstats = false;
+    let mut hosts = None;
+    let mut finished = None;
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(event)) if event.name().as_ref() == b"nmaprun" => saw_root = true,
-            Ok(Event::Empty(event)) if event.name().as_ref() == b"hosts" => {
-                for attribute in event.attributes().flatten() {
-                    let value = String::from_utf8_lossy(attribute.value.as_ref());
-                    match attribute.key.as_ref() {
-                        b"up" => hosts_up = value.parse().ok(),
-                        b"down" => hosts_down = value.parse().ok(),
-                        _ => {}
+        match reader.read_event().map_err(|error| error.to_string())? {
+            Event::Start(event) => {
+                let name = event.name().as_ref().to_vec();
+                if stack.is_empty() {
+                    if saw_root || name != b"nmaprun" {
+                        return Err("expected exactly one nmaprun document root".into());
+                    }
+                    saw_root = true;
+                }
+                if stack.len() >= MAX_NMAP_XML_DEPTH {
+                    return Err("Nmap XML nesting exceeds the depth budget".into());
+                }
+                // Attribute iterator errors (including duplicate keys) are fatal,
+                // rather than silently dropping malformed completion evidence.
+                let attributes = event
+                    .attributes()
+                    .take(MAX_NMAP_XML_ATTRIBUTES + 1)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| error.to_string())?;
+                if attributes.len() > MAX_NMAP_XML_ATTRIBUTES {
+                    return Err("Nmap XML element exceeds the attribute budget".into());
+                }
+                if stack.len() == 1 && name == b"runstats" {
+                    if saw_runstats {
+                        return Err("duplicate Nmap runstats".into());
+                    }
+                    saw_runstats = true;
+                }
+                if stack.len() == 2 && stack[1] == b"runstats" {
+                    if name == b"finished" {
+                        if finished.is_some() {
+                            return Err("duplicate Nmap completion marker".into());
+                        }
+                        let exit = attributes
+                            .iter()
+                            .find(|a| a.key.as_ref() == b"exit")
+                            .ok_or("Nmap completion marker has no exit status")?;
+                        finished = Some(exit.value.as_ref() == b"success");
+                    } else if name == b"hosts" {
+                        if hosts.is_some() {
+                            return Err("duplicate Nmap host summary".into());
+                        }
+                        let count = |key: &[u8]| -> Result<u64, String> {
+                            let value = attributes
+                                .iter()
+                                .find(|a| a.key.as_ref() == key)
+                                .ok_or("Nmap host summary is missing a count")?;
+                            std::str::from_utf8(value.value.as_ref())
+                                .ok()
+                                .and_then(|value| value.parse().ok())
+                                .ok_or_else(|| "Nmap host summary contains an invalid count".into())
+                        };
+                        hosts = Some((count(b"up")?, count(b"down")?));
                     }
                 }
+                stack.push(name);
             }
-            Ok(Event::Empty(event)) if event.name().as_ref() == b"finished" => {
-                for attribute in event.attributes().flatten() {
-                    if attribute.key.as_ref() == b"exit" && attribute.value.as_ref() == b"success" {
-                        finished_successfully = true;
-                    }
+            Event::End(event) => {
+                if stack.pop().as_deref() != Some(event.name().as_ref()) {
+                    return Err("Nmap XML contains an unmatched closing tag".into());
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(error) => return Err(format!("parse {}: {error}", path.display())),
+            Event::Text(text) if stack.is_empty() => {
+                if !text.as_ref().iter().all(u8::is_ascii_whitespace) {
+                    return Err("Nmap XML contains text outside its document root".into());
+                }
+            }
+            Event::CData(_) if stack.is_empty() => {
+                return Err("Nmap XML contains data outside its root".into())
+            }
+            Event::Decl(_) | Event::DocType(_) if saw_root => {
+                return Err("Nmap XML declaration appears after the root".into())
+            }
+            Event::Eof => break,
             _ => {}
         }
     }
-    if !saw_root {
-        return Err(format!("{} is not an Nmap XML document", path.display()));
+    if !saw_root || !stack.is_empty() {
+        return Err("Nmap XML document root is missing or incomplete".into());
     }
+    let (hosts_up, hosts_down) = hosts.ok_or("Nmap runstats host summary is missing")?;
     Ok(NmapSummary {
-        hosts_up: hosts_up.unwrap_or(0),
-        hosts_down: hosts_down.unwrap_or(0),
-        finished_successfully,
+        hosts_up,
+        hosts_down,
+        finished_successfully: finished.ok_or("Nmap runstats completion marker is missing")?,
     })
 }
 
@@ -785,6 +870,82 @@ mod tests {
         let corrupt = directory.path().join("corrupt.xml");
         tokio::fs::write(&corrupt, b"<not-nmap/>").await.unwrap();
         assert!(parse_nmap_xml(&corrupt).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_spoofed_completion_documents_cannot_be_checkpointed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalid.xml");
+        let cases = [
+            r#"<nmaprun><runstats><finished exit="success"/><hosts up="1" down="0"/></runstats>"#,
+            r#"<nmaprun><runstats><finished exit="success"/><hosts up="1" down="0"/></runstats></nmaprun><extra/>"#,
+            r#"<wrapper><nmaprun><runstats><finished exit="success"/><hosts up="1" down="0"/></runstats></nmaprun></wrapper>"#,
+            r#"<nmaprun><host><finished exit="success"/><hosts up="1" down="0"/></host></nmaprun>"#,
+            r#"<nmaprun><runstats><finished exit="error"/><finished exit="success"/><hosts up="1" down="0"/></runstats></nmaprun>"#,
+            r#"<nmaprun><runstats><finished exit="success" exit="error"/><hosts up="1" down="0"/></runstats></nmaprun>"#,
+            r#"<nmaprun><runstats><finished exit="success"/><hosts up="bad" down="0"/></runstats></nmaprun>"#,
+        ];
+        for document in cases {
+            tokio::fs::write(&path, document).await.unwrap();
+            assert!(
+                parse_nmap_xml(&path).await.is_err(),
+                "accepted invalid evidence: {document}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nmap_xml_size_and_depth_budgets_fail_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("oversized.xml");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_NMAP_XML_BYTES + 1).unwrap();
+        drop(file);
+        assert!(parse_nmap_xml(&path).await.unwrap_err().contains("64 MiB"));
+        let nested = format!("<nmaprun>{}{}<runstats><finished exit=\"success\"/><hosts up=\"1\" down=\"0\"/></runstats></nmaprun>", "<host>".repeat(MAX_NMAP_XML_DEPTH), "</host>".repeat(MAX_NMAP_XML_DEPTH));
+        assert!(parse_nmap_document(nested.as_bytes())
+            .unwrap_err()
+            .contains("depth budget"));
+    }
+
+    #[test]
+    fn only_direct_run_statistics_authorize_completion() {
+        let document = br#"<?xml version="1.0"?>
+            <!DOCTYPE nmaprun>
+            <nmaprun><host><script><finished exit="success"/><hosts up="999" down="999"/></script></host>
+            <runstats><finished exit="error"></finished><hosts up="1" down="2"></hosts></runstats>
+            </nmaprun><!-- normal trailing comment -->"#;
+        assert_eq!(
+            parse_nmap_document(document).unwrap(),
+            NmapSummary {
+                hosts_up: 1,
+                hosts_down: 2,
+                finished_successfully: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn nmap_xml_rejects_invalid_utf8_and_nonregular_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalid.xml");
+        tokio::fs::write(&path, b"<nmaprun><host>\xff</host><runstats><finished exit=\"success\"/><hosts up=\"1\" down=\"0\"/></runstats></nmaprun>").await.unwrap();
+        assert!(parse_nmap_xml(&path).await.unwrap_err().contains("UTF-8"));
+        let fifo = directory.path().join("output.fifo");
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), parse_nmap_xml(&fifo)).await;
+        assert!(result.unwrap().unwrap_err().contains("regular file"));
+        let attributes = (0..=MAX_NMAP_XML_ATTRIBUTES)
+            .map(|i| format!("a{i}=\"x\" "))
+            .collect::<String>();
+        let xml = format!("<nmaprun {attributes}></nmaprun>");
+        assert!(parse_nmap_document(xml.as_bytes())
+            .unwrap_err()
+            .contains("attribute budget"));
     }
 
     fn cancellation_test_spec(directory: &Path, executable: PathBuf) -> WorkerSpec {

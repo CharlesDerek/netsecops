@@ -31,6 +31,8 @@ use crate::job::{FailureCategory, OutputPaths, ProcessIdentity, ScanTask, TaskSt
 use crate::terminal::TerminalHub;
 
 const OUTPUT_TAIL_LINES: usize = 1_000;
+const MAX_OUTPUT_LINE_BYTES: usize = 16 * 1024;
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_NMAP_XML_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_NMAP_XML_DEPTH: usize = 128;
 const MAX_NMAP_XML_ATTRIBUTES: usize = 128;
@@ -341,7 +343,12 @@ pub async fn execute(
         }
     };
 
-    let recent_output = join_output(stdout_task, stderr_task).await;
+    let drain_budget = OUTPUT_DRAIN_TIMEOUT.min(
+        deadline
+            .deadline()
+            .saturating_duration_since(Instant::now()),
+    );
+    let recent_output = join_output(stdout_task, stderr_task, drain_budget).await;
     if !status.success() {
         append_structured_event(
             &paths,
@@ -680,20 +687,20 @@ fn consume_output<R>(
     log_path: PathBuf,
     label: &'static str,
     terminal: Option<TerminalHub>,
-) -> JoinHandle<Vec<String>>
+) -> OutputCollector
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    tokio::spawn(async move {
+    OutputCollector(tokio::spawn(async move {
         let mut tail = VecDeque::with_capacity(OUTPUT_TAIL_LINES);
-        let mut lines = BufReader::new(stream).lines();
+        let mut reader = BufReader::new(stream);
         let mut log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(log_path)
             .await
             .ok();
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Ok(Some(line)) = read_bounded_output_line(&mut reader).await {
             let rendered = format!("[{label}] {line}");
             if let Some(terminal) = &terminal {
                 let _ = terminal.try_publish(rendered.clone());
@@ -707,15 +714,87 @@ where
             tail.push_back(rendered);
         }
         tail.into()
-    })
+    }))
+}
+
+// JoinHandle alone detaches on drop. Keep reader ownership tied to execution,
+// including every early error, cancellation, or timeout path.
+struct OutputCollector(JoinHandle<Vec<String>>);
+impl Drop for OutputCollector {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn read_bounded_output_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> std::io::Result<Option<String>> {
+    let mut line = Vec::new();
+    let mut truncated = false;
+    loop {
+        let buffer = reader.fill_buf().await?;
+        if buffer.is_empty() {
+            if line.is_empty() && !truncated {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = buffer.iter().position(|byte| *byte == b'\n');
+        let data_len = newline.unwrap_or(buffer.len());
+        let keep = data_len.min(MAX_OUTPUT_LINE_BYTES - line.len());
+        line.extend_from_slice(&buffer[..keep]);
+        truncated |= keep < data_len;
+        let consumed = data_len + usize::from(newline.is_some());
+        reader.consume(consumed);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if !truncated && line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    let mut rendered = String::from_utf8_lossy(&line).into_owned();
+    if rendered.len() > MAX_OUTPUT_LINE_BYTES {
+        let mut end = MAX_OUTPUT_LINE_BYTES;
+        while !rendered.is_char_boundary(end) {
+            end -= 1;
+        }
+        rendered.truncate(end);
+        truncated = true;
+    }
+    if truncated {
+        rendered.push_str(" [line truncated]");
+    }
+    Ok(Some(rendered))
 }
 
 async fn join_output(
-    stdout: JoinHandle<Vec<String>>,
-    stderr: JoinHandle<Vec<String>>,
+    mut stdout: OutputCollector,
+    mut stderr: OutputCollector,
+    budget: Duration,
 ) -> Vec<String> {
-    let mut combined = stdout.await.unwrap_or_default();
-    combined.extend(stderr.await.unwrap_or_default());
+    let mut combined = Vec::new();
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+    let deadline = sleep(budget);
+    tokio::pin!(deadline);
+    while !stdout_done || !stderr_done {
+        tokio::select! {
+            result = &mut stdout.0, if !stdout_done => {
+                stdout_done = true;
+                combined.extend(result.unwrap_or_default());
+            }
+            result = &mut stderr.0, if !stderr_done => {
+                stderr_done = true;
+                combined.extend(result.unwrap_or_default());
+            }
+            _ = &mut deadline => {
+                combined.push("[worker] output drain deadline reached; remaining output discarded".into());
+                break;
+            }
+        }
+    }
+    // Dropping the collectors aborts any inherited pipe readers still waiting.
     if combined.len() > OUTPUT_TAIL_LINES {
         combined.drain(..combined.len() - OUTPUT_TAIL_LINES);
     }
@@ -946,6 +1025,62 @@ mod tests {
         assert!(parse_nmap_document(xml.as_bytes())
             .unwrap_err()
             .contains("attribute budget"));
+    }
+
+    #[tokio::test]
+    async fn output_collection_bounds_oversized_lines_and_keeps_following_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let producer = tokio::spawn(async move {
+            writer.write_all(&vec![b'x'; 128 * 1024]).await.unwrap();
+            writer.write_all(b"\nafter\n").await.unwrap();
+        });
+        let stdout = consume_output(reader, directory.path().join("out.log"), "stdout", None);
+        let stderr = consume_output(
+            tokio::io::empty(),
+            directory.path().join("err.log"),
+            "stderr",
+            None,
+        );
+        let output = join_output(stdout, stderr, Duration::from_secs(1)).await;
+        producer.await.unwrap();
+        assert_eq!(output.len(), 2);
+        assert!(output[0].len() <= 16 * 1024 + 64);
+        assert!(output[0].contains("[line truncated]"));
+        assert_eq!(output[1], "[stdout] after");
+    }
+
+    #[tokio::test]
+    async fn open_output_pipe_does_not_hold_the_completed_worker_forever() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_writer, reader) = tokio::io::duplex(1024);
+        let stdout = consume_output(reader, directory.path().join("out.log"), "stdout", None);
+        let stderr = consume_output(
+            &b"useful error\n"[..],
+            directory.path().join("err.log"),
+            "stderr",
+            None,
+        );
+        let output = tokio::time::timeout(
+            Duration::from_millis(200),
+            join_output(stdout, stderr, Duration::from_millis(50)),
+        )
+        .await;
+        let output = output.expect("inherited open pipes must have a bounded drain");
+        assert!(output.iter().any(|line| line == "[stderr] useful error"));
+    }
+
+    #[tokio::test]
+    async fn dropping_output_collector_closes_its_pipe_instead_of_detaching() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut writer, reader) = tokio::io::duplex(1);
+        let collector = consume_output(reader, directory.path().join("out.log"), "stdout", None);
+        drop(collector);
+        let write = tokio::time::timeout(Duration::from_secs(1), writer.write_all(b"xx")).await;
+        assert!(
+            write.unwrap().is_err(),
+            "dropping execution must close the reader"
+        );
     }
 
     fn cancellation_test_spec(directory: &Path, executable: PathBuf) -> WorkerSpec {

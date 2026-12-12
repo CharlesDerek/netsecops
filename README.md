@@ -811,3 +811,17 @@ different control socket paths) from recovering or launching the same persisted
 work. The lock releases when the process exits; its small file intentionally
 remains and must not be deleted while a daemon is running. Socket binding also
 precedes recovery, so losing a socket bind race cannot start a worker.
+
+Scan checkpoint validation requires one complete Nmap XML document with a unique
+runstats completion marker and numeric host counts. XML input is limited to
+64 MiB and 128 nesting levels; malformed UTF-8, ambiguous attributes, incomplete
+roots and completion markers outside the real footer are rejected. This protects
+resumable checkpoints from incomplete or misleading output, rather than treating
+a stray success tag as completed evidence.
+
+Worker stdout/stderr readers retain at most 16 KiB per line, mark truncation, and
+continue with subsequent lines. Readers are owned by the worker and aborted on
+cancellation or early failure. After process exit, both output pipes drain
+concurrently for at most one second (or the remaining execution deadline), so an
+inherited open pipe cannot strand completion or hide already-finished diagnostics.
+The separate Nmap XML and normal result artifacts remain the checkpoint evidence.
